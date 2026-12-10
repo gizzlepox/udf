@@ -831,14 +831,17 @@ func growRoot(t *testing.T, im *udftest.Image, lay *udftest.Layout, extra []byte
 	patchRetag(im, loc.Sector, feAD, u32(uint32(size)+uint32(len(extra))))
 }
 
-func TestReadDirectory_TrailingZeros(t *testing.T) {
+func TestReadDirectory_ZerosInsideInfoLength(t *testing.T) {
+	// A directory is FIDs only (ECMA-167 4/8.6 figure 4/5) up to its
+	// Information Length (4/14.9.10): zeros there are no slack.
 	for _, n := range []int{1, 4, 64, 1000} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			im, lay, _ := smallDir(t, "a", "b")
 			growRoot(t, im, lay, make([]byte, n))
 			s := mustSpace(t, im, im.Size())
-			if got := names(mustDir(t, s, rootEntry(t, s))); !slices.Equal(got, []string{"a", "b"}) {
-				t.Errorf("names %q", got)
+			_, err := s.readDirectory(rootEntry(t, s))
+			if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/8.6" {
+				t.Errorf("Section %q", ce.Section)
 			}
 		})
 	}
@@ -982,7 +985,7 @@ func TestReadDirectory_RecordedWinsOverGenerated(t *testing.T) {
 func TestReadDirectory_MirrorRecovers(t *testing.T) {
 	for _, blk := range []uint32{0, 1} { // a block with the first FIDs, a block FIDs cross into
 		t.Run(fmt.Sprintf("block %d", blk), func(t *testing.T) {
-			im, lay, s, files := mirrorDir(t, true)
+			im, lay, s, files := mirrorDir(t, true, 0)
 			e := rootEntry(t, s)
 			im.SetSector(lay.PartitionSector(1, e.ext[0].block+blk), nil)
 			d, err := s.readDirectory(e)
@@ -994,15 +997,49 @@ func TestReadDirectory_MirrorRecovers(t *testing.T) {
 			}
 		})
 	}
+	t.Run("block starting at a FID boundary", func(t *testing.T) {
+		im, lay, s, files := mirrorDir(t, true, 10)
+		e := rootEntry(t, s)
+		if len(e.ext) != 1 || e.size < 3*sectorSize {
+			t.Fatalf("directory of %d bytes in %d extents", e.size, len(e.ext))
+		}
+		// The last block: its FIDs start at its first byte, and a zeroed
+		// copy must not pass for trailing slack.
+		last := uint32((e.size - 1) / sectorSize)
+		im.SetSector(lay.PartitionSector(1, e.ext[0].block+last), nil)
+		d, err := s.readDirectory(e)
+		if err != nil {
+			t.Fatalf("readDirectory: %v", err)
+		}
+		if got := names(d); !slices.Equal(got, files) {
+			t.Errorf("names %q", got)
+		}
+	})
+	t.Run("main and mirror damaged in different blocks", func(t *testing.T) {
+		// Block 0 is lost in the Metadata File, block 1 in the Mirror File:
+		// together the copies hold every FID.
+		im, lay, s, files := mirrorDir(t, true, 0)
+		e := rootEntry(t, s)
+		b := e.ext[0].block
+		im.SetSector(lay.PartitionSector(1, b), nil)
+		im.SetSector(mirrorSector(lay, b+1), nil)
+		d, err := s.readDirectory(e)
+		if err != nil {
+			t.Fatalf("readDirectory: %v", err)
+		}
+		if got := names(d); !slices.Equal(got, files) {
+			t.Errorf("names %q", got)
+		}
+	})
 	t.Run("shared allocation", func(t *testing.T) {
-		im, lay, s, _ := mirrorDir(t, false)
+		im, lay, s, _ := mirrorDir(t, false, 0)
 		e := rootEntry(t, s)
 		im.SetSector(lay.PartitionSector(1, e.ext[0].block+1), nil)
 		_, err := s.readDirectory(e)
 		wantCorrupt(t, err)
 	})
 	t.Run("both copies damaged", func(t *testing.T) {
-		im, lay, s, _ := mirrorDir(t, true)
+		im, lay, s, _ := mirrorDir(t, true, 0)
 		e := rootEntry(t, s)
 		b := e.ext[0].block + 1
 		im.SetSector(lay.PartitionSector(1, b), nil)

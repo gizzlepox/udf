@@ -1,6 +1,7 @@
 package udf
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"strconv"
@@ -221,16 +222,23 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 	d := &directory{byName: map[string]int{}}
 	var recorded []string // recorded names of translated entries, by entry
 	fids := 0
-	retried := -1 // byte whose blocks were read again through the Metadata Mirror File
-	// repair handles a FID at byte o that fails verification with err: on
-	// a volume with the Duplicate Metadata Flag set it reads the blocks the
-	// FID can occupy again through the Metadata Mirror File, once per FID
-	// (UDF 2.50 2.2.13, design 6.4), and reports whether to parse again.
+	// Mirror repair of the FID at byte rep.at: the blocks from the one
+	// holding it up to byte rep.next were read again through the Metadata
+	// Mirror File.
+	rep := struct{ at, next int }{at: -1}
+	// repair handles the FID at byte o that fails verification with err
+	// (design 6.4): on a volume with the Duplicate Metadata Flag set it
+	// reads the block holding byte o again through the Metadata Mirror File
+	// (UDF 2.50 2.2.13) and reports whether to parse again; if the FID
+	// still fails and its recorded length reaches past the blocks read so
+	// far, it reads one more block, up to the largest FID. Other blocks
+	// keep their Metadata File copy. The FID failing with every block it
+	// can occupy read again is a *CorruptError at UDF 2.50 2.2.13 wrapping
+	// err; without a mirror to read, err is returned.
 	repair := func(o int, err error) (bool, error) {
-		if !isCorrupt(err) {
-			return false, err
-		}
-		if retried == o {
+		if rep.at != o {
+			rep.at, rep.next = o, o&^(sectorSize-1)
+		} else if rep.next >= min(len(data), o+fidExtent(data[o:])) {
 			return false, &udferr.CorruptError{
 				Structure: "File Identifier Descriptor", Section: "UDF 2.50 2.2.13", Offset: s.dataOffset(e, o),
 				Reason: "directory byte " + strconv.Itoa(o) +
@@ -238,37 +246,29 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 				Err: err,
 			}
 		}
-		lo := o &^ (sectorSize - 1)
-		hi := min(len(data), (o+maxFIDSize+sectorSize-1)&^(sectorSize-1))
-		ok, merr := s.readMirror(e, data[lo:hi], int64(lo))
+		end := min(len(data), rep.next+sectorSize)
+		ok, merr := s.readMirror(e, data[rep.next:end], int64(rep.next))
 		if merr != nil {
 			return false, errors.Join(err, merr)
 		}
-		if ok {
-			retried = o
+		if !ok {
+			return false, err
 		}
-		return ok, err
+		rep.next = end
+		return true, nil
 	}
 	for o := 0; o < len(data); {
 		at := s.dataOffset(e, o)
 		if data[o] == 0 {
-			if fids > 0 && isZero(data[o:]) {
-				break
-			}
 			again, err := repair(o, &udferr.CorruptError{
 				Structure: "File Identifier Descriptor", Section: dirSection, Offset: at,
-				Reason: "byte " + strconv.Itoa(o) + " of the directory data starts no descriptor and is not trailing zeros",
+				Reason: "byte " + strconv.Itoa(o) + " of the directory data starts no File Identifier Descriptor" +
+					" (ECMA-167 4/8.6: the Information Length holds only FIDs)",
 			})
 			if !again {
 				return nil, err
 			}
 			continue
-		}
-		fids++
-		if fids > maxDirectoryEntries {
-			return nil, &udferr.CorruptError{
-				Structure: "File Identifier Descriptor", Section: dirSection, Offset: at, Reason: "limit",
-			}
 		}
 		loc, ok := e.blockAt(int64(o))
 		if !ok {
@@ -283,8 +283,13 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 			if !again {
 				return nil, err
 			}
-			fids--
 			continue
+		}
+		fids++
+		if fids > maxDirectoryEntries {
+			return nil, &udferr.CorruptError{
+				Structure: "File Identifier Descriptor", Section: dirSection, Offset: at, Reason: "limit",
+			}
 		}
 		o += f.Size
 		if f.Characteristics&(desc.FIDParent|desc.FIDDeleted) != 0 {
@@ -335,9 +340,15 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 	return d, nil
 }
 
-// maxFIDSize is the largest File Identifier Descriptor: 38 + L_IU + L_FI
-// with a 16-bit L_IU and an 8-bit L_FI, padded to 4 bytes (ECMA-167 4/14.4).
-const maxFIDSize = (38 + 65535 + 255 + 3) &^ 3
+// fidExtent returns the length the FID at b[0] records, 38 + L_IU + L_FI
+// padded to 4 bytes (ECMA-167 4/14.4.9), or 38 when b is shorter than its
+// header.
+func fidExtent(b []byte) int {
+	if len(b) < 38 {
+		return 38
+	}
+	return (38 + int(binary.LittleEndian.Uint16(b[36:])) + int(b[19]) + 3) &^ 3
+}
 
 // dataOffset returns the byte offset in the image of byte o of the data of
 // e, the ICB block for embedded data, or -1 when it has none.

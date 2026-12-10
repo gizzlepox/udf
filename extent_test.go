@@ -239,11 +239,12 @@ func (r nilShortReaderAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // mirrorDir builds a metadata volume whose root directory data spans
-// several metadata blocks, with the Duplicate Metadata Flag as dup.
-func mirrorDir(t *testing.T, dup bool) (*udftest.Image, *udftest.Layout, *space, []string) {
+// several metadata blocks, with the Duplicate Metadata Flag as dup and
+// the builder's FIDsPerBlockLimit as limit (0: FIDs cross blocks).
+func mirrorDir(t *testing.T, dup bool, limit int) (*udftest.Image, *udftest.Layout, *space, []string) {
 	t.Helper()
 	files := manyNames(120)
-	root := udftest.Dir{}
+	root := udftest.Dir{FIDsPerBlockLimit: limit}
 	for _, n := range files {
 		root.Children = append(root.Children, udftest.File{Name: n, Data: []byte(n)})
 	}
@@ -252,7 +253,7 @@ func mirrorDir(t *testing.T, dup bool) (*udftest.Image, *udftest.Layout, *space,
 }
 
 func TestReadMirror(t *testing.T) {
-	im, lay, s, _ := mirrorDir(t, true)
+	im, lay, s, _ := mirrorDir(t, true, 0)
 	e := rootEntry(t, s)
 	want := readAll(t, e, im)
 	if e.size <= 2*sectorSize || !e.ext[0].meta {
@@ -270,7 +271,7 @@ func TestReadMirror(t *testing.T) {
 	}
 
 	// Shared allocation: the mirror is the same blocks, nothing to retry.
-	_, _, s2, _ := mirrorDir(t, false)
+	_, _, s2, _ := mirrorDir(t, false, 0)
 	e2 := rootEntry(t, s2)
 	if ok, err := s2.readMirror(e2, make([]byte, 10), 0); ok || err != nil {
 		t.Errorf("shared allocation: readMirror = %v, %v; want false, nil", ok, err)
