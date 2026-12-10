@@ -1,6 +1,7 @@
 package udf
 
 import (
+	"encoding/binary"
 	"errors"
 	"math"
 	"strconv"
@@ -136,16 +137,31 @@ func (s *space) blockOffset(at desc.LBAddr) int64 {
 }
 
 // readDirect reads the direct entry, a File Entry or an Extended File
-// Entry (ECMA-167 4/14.9, 4/14.17), at at; its Tag Location must be the
-// block (4/7.2.8).
+// Entry (ECMA-167 4/14.9, 4/14.17), at address at; its Tag Location must
+// be the block (4/7.2.8). A block without a descriptor tag fails with a
+// *CorruptError that wraps errNoTag.
 func (s *space) readDirect(at desc.LBAddr) (desc.Entry, error) {
 	var e desc.Entry
 	_, err := s.readDescriptor(at.Partition, at.Block, "File Entry", "ECMA-167 4/14.9", func(blk []byte, loc uint32) error {
+		if !hasTag(blk) {
+			return &udferr.CorruptError{
+				Structure: "File Entry", Section: "ECMA-167 4/7.2.1", Offset: -1,
+				Reason: "no descriptor tag where the ICB is", Err: errNoTag,
+			}
+		}
 		var err error
 		e, err = desc.ParseEntry(blk, loc)
 		return err
 	})
 	return e, err
+}
+
+// hasTag reports whether blk starts with a descriptor tag: a valid Tag
+// Checksum and a Tag Identifier other than 0, which no descriptor has
+// (ECMA-167 4/7.2.1, 4/7.2.3).
+func hasTag(blk []byte) bool {
+	t, err := desc.ParseTag(blk)
+	return err == nil && t.ID != 0
 }
 
 // resolveICB returns the prevailing direct entry of the ICB at address at
@@ -154,14 +170,18 @@ func (s *space) readDirect(at desc.LBAddr) (desc.Entry, error) {
 // Under strategy 4096 (UDF 2.50 6.6) each ICB holds a direct entry at
 // block b and an Indirect Entry at block b+1 (4/14.7) naming the next ICB,
 // which is read the same way; a Terminal Entry (4/14.8) or a block without
-// a descriptor tag at b+1 ends the list, and the last direct entry read
-// prevails. Any other descriptor at b+1 is a *CorruptError. At most 1024
+// a descriptor tag at b+1 ends the list, as does an Indirect Entry whose
+// ICB has no descriptor tag where its direct entry belongs (an ICB not yet
+// recorded, 4/8.10 Note 12), and the last direct entry read prevails. Any
+// other descriptor at b+1 is a *CorruptError. At most 1024
 // Indirect Entries are followed (design 9) and an ICB reached twice is a
 // loop (*CorruptError). A strategy other than 4 and 4096 is an
 // *UnsupportedError (UDF 2.50 2.3.5.1).
 func (s *space) resolveICB(at desc.LBAddr) (desc.Entry, desc.LBAddr, error) {
 	const section = "UDF 2.50 6.6"
 	seen := map[desc.LBAddr]bool{}
+	var prev desc.Entry
+	var prevAt desc.LBAddr
 	for hops := 0; ; hops++ {
 		if seen[at] {
 			return desc.Entry{}, at, &udferr.CorruptError{
@@ -172,6 +192,9 @@ func (s *space) resolveICB(at desc.LBAddr) (desc.Entry, desc.LBAddr, error) {
 		}
 		seen[at] = true
 		e, err := s.readDirect(at)
+		if hops > 0 && errors.Is(err, errNoTag) {
+			return prev, prevAt, nil
+		}
 		if err != nil {
 			return desc.Entry{}, at, err
 		}
@@ -193,7 +216,7 @@ func (s *space) resolveICB(at desc.LBAddr) (desc.Entry, desc.LBAddr, error) {
 				Structure: "Indirect Entry", Section: section, Offset: s.blockOffset(at), Reason: "limit",
 			}
 		}
-		at = next
+		prev, prevAt, at = e, at, next
 	}
 }
 
@@ -210,7 +233,8 @@ func strategySection(st uint16) string {
 // 2.50 6.6) and returns the ICB its Indirect Entry names (ECMA-167
 // 4/14.7.3), or ok false when the list ends there: a Terminal Entry
 // (4/14.8), a block without a descriptor tag (Tag Checksum failing or Tag
-// Identifier 0, 4/7.2.1), the end of the partition, or an Indirect ICB
+// Identifier 0, 4/7.2.1), the end of the partition (for the metadata
+// partition, of the Metadata File, UDF 2.50 2.2.13), or an Indirect ICB
 // whose Extent Length is 0 (no ICB specified, 4/14.14.2.2). A tag of
 // another descriptor, or an Indirect or Terminal Entry that fails
 // verification, is a *CorruptError.
@@ -222,21 +246,24 @@ func (s *space) nextICB(at desc.LBAddr) (next desc.LBAddr, ok bool, err error) {
 	if err != nil {
 		return next, false, err
 	}
-	if p.kind == pmapPhysical && at.Block+1 >= p.length {
+	limit := uint64(p.length)
+	if p.kind == pmapMetadata {
+		limit = uint64(fileBlocks(s.meta.runs()))
+	}
+	if uint64(at.Block)+1 >= limit {
 		return next, false, nil
 	}
 	b := at.Block + 1
 	var ie *desc.IE
 	_, err = s.readDescriptor(at.Partition, b, "Indirect Entry", "ECMA-167 4/14.7", func(blk []byte, loc uint32) error {
 		ie = nil
-		t, err := desc.ParseTag(blk)
-		if err != nil || t.ID == 0 {
+		if !hasTag(blk) {
 			return &udferr.CorruptError{
 				Structure: "Indirect Entry", Section: "UDF 2.50 6.6", Offset: -1,
 				Reason: "no descriptor tag after the direct entry", Err: errNoTag,
 			}
 		}
-		switch t.ID {
+		switch id := binary.LittleEndian.Uint16(blk); id {
 		case desc.TagIE:
 			v, err := desc.ParseIE(blk, loc)
 			if err != nil {
@@ -249,7 +276,7 @@ func (s *space) nextICB(at desc.LBAddr) (next desc.LBAddr, ok bool, err error) {
 			return err
 		default:
 			return udferr.Corrupt("Indirect Entry", "UDF 2.50 6.6",
-				desc.DescriptorName(t.ID)+" after a strategy 4096 direct entry, want an Indirect or Terminal Entry")
+				desc.DescriptorName(id)+" after a strategy 4096 direct entry, want an Indirect or Terminal Entry")
 		}
 	})
 	switch {
@@ -269,34 +296,39 @@ func (s *space) nextICB(at desc.LBAddr) (next desc.LBAddr, ok bool, err error) {
 //
 //   - The sequence ends at the end of the field, at a descriptor of length
 //     0, or continues at an Allocation Extent Descriptor named by a
-//     descriptor of type 3 (4/12, 4/14.5; UDF 2.50 2.3.11) in the partition
-//     of the descriptor that names it (UDF 2.50 2.3.10 NOTE; a long_ad or
-//     ext_ad naming another partition is a *CorruptError). The AED's tag is
+//     descriptor of type 3 (4/12, 4/14.5; UDF 2.50 2.3.11): for a short_ad
+//     in the partition of the descriptor (4/14.14.1.2), for a long_ad or
+//     ext_ad in the partition it names (4/14.14.2.2). On a volume with a
+//     Metadata Partition Map that partition must be the one the type 3
+//     descriptor is recorded in (UDF 2.50 2.3.10 NOTE), else a
+//     *CorruptError. The AED's tag is
 //     verified with its block as Tag Location; its descriptors follow its
 //     24 bytes within the block. At most 65536 AEDs and 1048576 descriptors
 //     are read and an AED reached twice is a loop (design 9).
-//   - Every extent contributes its Extent Length to the data space (4/12):
-//     types 1 and 2 read as zeros (4/14.14.1.1, UDF 2.50 5.4); of type 0,
-//     the first Recorded Length bytes (all of them for short_ad and long_ad)
-//     come from the medium and must lie in the partition (3/8.8.1), the
-//     rest read as zeros (4/14.14.3.2). A short_ad's extent is in the
-//     partition of the descriptor (4/14.14.1.2).
-//   - Of type 0, an Information Length that differs from the Recorded
-//     Length means transformed data (4/14.14.3.3, Note 46): an
+//   - Every extent contributes its Information Length to the file body
+//     (4/14.9.10, 4/12): the Extent Length for a short_ad or long_ad, the
+//     Information Length field for an ext_ad (4/14.14.3.3, Note 46). Types
+//     1 and 2 read as zeros (4/14.14.1.1, UDF 2.50 5.4); of type 0 the
+//     bytes come from the medium and must lie in the partition (3/8.8.1).
+//     A short_ad's extent is in the partition of the descriptor
+//     (4/14.14.1.2).
+//   - Of type 0, an ext_ad whose Information Length differs from its
+//     Recorded Length holds transformed data (4/14.14.3.3, Note 46): an
 //     *UnsupportedError.
-//   - Only the last extent of the File Body may have a length that is not
-//     a multiple of the block size; after it only allocated and unrecorded
-//     extents of the File Tail may follow (4/12.1, figure 4/8; UDF 2.50
-//     2.3.6.4).
-//   - The extents must cover the Information Length (4/14.9.10); extents
-//     past it are dropped.
+//   - Only the last extent of the File Body may have an Information Length
+//     that is not a multiple of the block size; after it only allocated and
+//     unrecorded extents of the File Tail may follow (4/12.1, figure 4/8;
+//     UDF 2.50 2.3.6.4).
+//   - The extents must cover the Information Length of the entry
+//     (4/14.9.10); extents wholly past it are dropped, the one holding its
+//     last byte is kept whole.
 func (s *space) extents(raw desc.Entry, at desc.LBAddr, off, size int64) ([]extent, error) {
 	form := raw.ICB.Form()
 	name := desc.DescriptorName(raw.Tag.ID)
 	b, ref, holder := raw.AD, at.Partition, off // descriptors, their partition, their byte offset
 	m := &extentMap{s: s}
 	count, aeds := 0, 0
-	seen := map[uint32]bool{}
+	seen := map[desc.LBAddr]bool{}
 	for {
 		ads, _, err := desc.ParseADs(b, form)
 		if err != nil {
@@ -325,20 +357,25 @@ func (s *space) extents(raw desc.Entry, at desc.LBAddr, off, size int64) ([]exte
 				Structure: "Allocation Extent Descriptor", Section: "ECMA-167 4/14.5", Offset: off, Reason: "limit",
 			}
 		}
-		if cont.HasPartition && cont.Partition != ref {
+		next := ref
+		if cont.HasPartition {
+			next = cont.Partition
+		}
+		if s.meta != nil && next != ref {
 			return nil, &udferr.CorruptError{
 				Structure: "allocation descriptors", Section: "UDF 2.50 2.3.10", Offset: holder,
-				Reason: "continuation extent in partition " + strconv.Itoa(int(cont.Partition)) +
+				Reason: "continuation extent in partition " + strconv.Itoa(int(next)) +
 					", the descriptor is recorded in partition " + strconv.Itoa(int(ref)),
 			}
 		}
-		if seen[cont.Block] {
+		ref = next
+		if seen[desc.LBAddr{Block: cont.Block, Partition: ref}] {
 			return nil, &udferr.CorruptError{
 				Structure: "Allocation Extent Descriptor", Section: "ECMA-167 4/14.5", Offset: holder,
 				Reason: "block " + strconv.FormatUint(uint64(cont.Block), 10) + " is reached twice (loop)",
 			}
 		}
-		seen[cont.Block] = true
+		seen[desc.LBAddr{Block: cont.Block, Partition: ref}] = true
 		var aed desc.AED
 		_, err = s.readDescriptor(ref, cont.Block, "Allocation Extent Descriptor", "ECMA-167 4/14.5",
 			func(blk []byte, loc uint32) error {
@@ -358,11 +395,10 @@ func (s *space) extents(raw desc.Entry, at desc.LBAddr, off, size int64) ([]exte
 				strconv.FormatInt(m.end, 10) + " bytes the allocation descriptors describe",
 		}
 	}
-	ext := m.ext[:findExtent(m.ext, size)]
-	if len(ext) == 0 {
+	if size == 0 {
 		return nil, nil
 	}
-	return ext, nil
+	return m.ext[:findExtent(m.ext, size-1)+1], nil
 }
 
 // extentMap accumulates the extents of a file.
@@ -370,42 +406,43 @@ type extentMap struct {
 	s       *space
 	ext     []extent
 	end     int64 // data space described so far
+	last    int64 // information length of the last descriptor added
 	partial bool  // an extent whose length is not a block multiple was added
 }
 
 // add appends the extent of the data descriptor ad (types 0 to 2), recorded
-// in partition ref, by the rules of space.extents.
+// in partition ref, by the rules of space.extents: it contributes its
+// Information Length (ad.Info, equal to the Extent Length for a short_ad
+// or long_ad) to the file body.
 func (m *extentMap) add(ad *desc.AD, ref uint16) error {
 	if m.partial && ad.Type != desc.AllocatedNotRecorded {
 		return udferr.Corrupt("allocation descriptors", "ECMA-167 4/12.1",
-			"an extent follows one of "+strconv.FormatInt(m.ext[len(m.ext)-1].length, 10)+
+			"an extent follows one of "+strconv.FormatInt(m.last, 10)+
 				" bytes, not a multiple of the block size, that is not the last of the file body")
 	}
-	if ad.Length%sectorSize != 0 {
+	off, length := m.end, int64(ad.Info)
+	if length%sectorSize != 0 {
 		m.partial = true
 	}
-	off, length := m.end, int64(ad.Length)
 	m.end += length
+	m.last = length
 	if ad.Type != desc.Recorded {
-		m.zero(off, length)
+		if length > 0 {
+			m.zero(off, length)
+		}
 		return nil
 	}
 	if ad.Info != ad.Recorded {
 		return &UnsupportedError{Feature: "transformed extent", Section: "ECMA-167 4/14.14.3.3"}
 	}
+	if length == 0 {
+		return nil
+	}
 	part := ref
 	if ad.HasPartition {
 		part = ad.Partition
 	}
-	if rec := int64(ad.Recorded); rec > 0 {
-		if err := m.recorded(part, ad.Block, off, rec); err != nil {
-			return err
-		}
-	}
-	if rest := length - int64(ad.Recorded); rest > 0 {
-		m.zero(off+int64(ad.Recorded), rest)
-	}
-	return nil
+	return m.recorded(part, ad.Block, off, length)
 }
 
 // zero appends length bytes that read as zeros from file offset off,

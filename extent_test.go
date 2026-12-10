@@ -102,26 +102,45 @@ func TestReadAt_SparseType1And2(t *testing.T) {
 }
 
 func TestReadAt_ExtRecordedShorter(t *testing.T) {
+	// An ext_ad contributes its Information Length to the file body
+	// (ECMA-167 4/14.9.10, 4/12, Note 46), not its Extent Length: only the
+	// recorded bytes are data, the rest of the extent is not.
 	f := udftest.File{Pattern: pattern, Size: 3 * sectorSize, ExtentBytes: sectorSize, Form: udftest.FormExt}
-	im, lay, s := fileImage(t, f, false)
-	n := lay.Entries["f"].Sector
-	// First ext_ad: 1000 of 2048 bytes recorded; second: none recorded.
-	im.Patch(n, feAD+4, append(u32(1000), u32(1000)...))
-	patchRetag(im, n, feAD+20+4, append(u32(0), u32(0)...))
-	e := mustEntry(t, s, icbOf(lay))
-	if e.size != 3*sectorSize {
-		t.Errorf("size %d", e.size)
-	}
-	want := f.Content()
-	clear(want[1000 : 2*sectorSize])
-	if got := readAll(t, e, im); !bytes.Equal(got, want) {
-		t.Error("data differs")
-	}
-	// A read inside the unrecorded rest of the first extent.
-	p := make([]byte, 100)
-	if n, err := e.readAt(im, p, 1500); n != 100 || err != nil || !bytes.Equal(p, make([]byte, 100)) {
-		t.Errorf("readAt(1500) = %d, %v, %x", n, err, p[:8])
-	}
+	t.Run("extent longer than its information", func(t *testing.T) {
+		im, lay, s := fileImage(t, f, false)
+		n := lay.Entries["f"].Sector
+		// The first extent claims two blocks, one of them recorded.
+		patchRetag(im, n, feAD, append(u32(2*sectorSize), append(u32(sectorSize), u32(sectorSize)...)...))
+		e := mustEntry(t, s, icbOf(lay))
+		if got := readAll(t, e, im); !bytes.Equal(got, f.Content()) {
+			t.Error("data differs")
+		}
+	})
+	t.Run("last extent partly recorded", func(t *testing.T) {
+		im, lay, s := fileImage(t, f, false)
+		n := lay.Entries["f"].Sector
+		im.Patch(n, feAD+2*20+4, append(u32(1000), u32(1000)...))
+		patchRetag(im, n, feInfoLen, u64(2*sectorSize+1000))
+		e := mustEntry(t, s, icbOf(lay))
+		if got := readAll(t, e, im); !bytes.Equal(got, f.Content()[:2*sectorSize+1000]) {
+			t.Error("data differs")
+		}
+		patchRetag(im, n, feInfoLen, u64(2*sectorSize+1001))
+		_, err := s.readEntry(icbOf(lay))
+		if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/14.9.10" {
+			t.Errorf("Section %q", ce.Section)
+		}
+	})
+	t.Run("partly recorded extent in the body", func(t *testing.T) {
+		// Its information, 1000 bytes, is not a block multiple and it is
+		// not last (ECMA-167 4/12.1).
+		im, lay, s := fileImage(t, f, false)
+		patchRetag(im, lay.Entries["f"].Sector, feAD+4, append(u32(1000), u32(1000)...))
+		_, err := s.readEntry(icbOf(lay))
+		if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/12.1" {
+			t.Errorf("Section %q", ce.Section)
+		}
+	})
 }
 
 func TestReadAt_Boundaries(t *testing.T) {
@@ -197,9 +216,24 @@ func TestReadAt_ShortImage(t *testing.T) {
 	if ce := wantCorrupt(t, err); !errors.Is(err, io.ErrUnexpectedEOF) || n != 2*sectorSize+100 || ce.Offset != last+100 {
 		t.Errorf("n %d err %v", n, err)
 	}
+	n, err = e.readAt(nilShortReaderAt{im}, make([]byte, 3*sectorSize), 0)
+	if ce := wantCorrupt(t, err); !errors.Is(err, io.ErrUnexpectedEOF) || n != 3*sectorSize-1 || ce.Section != "ECMA-167 3/8.7" {
+		t.Errorf("short read without an error: n %d err %v", n, err)
+	}
 	boom := errors.New("boom")
 	_, err = e.readAt(failReaderAt{err: boom}, make([]byte, 10), 0)
 	if !errors.Is(err, boom) || errors.Is(err, ErrCorrupt) {
 		t.Errorf("reader error %v, want it wrapped and not ErrCorrupt", err)
 	}
+}
+
+// nilShortReaderAt returns one byte less than asked, with a nil error.
+type nilShortReaderAt struct{ ra io.ReaderAt }
+
+func (r nilShortReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, _ := r.ra.ReadAt(p[:len(p)-1], off)
+	return n, nil
 }

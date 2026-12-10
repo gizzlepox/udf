@@ -49,10 +49,11 @@ func mustEntry(t *testing.T, s *space, icb desc.LongAD) *entry {
 	return e
 }
 
-// readAll reads the whole data of e from r in one call.
+// readAll reads the whole data of e from r in one call into a buffer
+// filled with 0xFF, so bytes that readAt does not write show.
 func readAll(t *testing.T, e *entry, r io.ReaderAt) []byte {
 	t.Helper()
-	b := make([]byte, e.size)
+	b := bytes.Repeat([]byte{0xFF}, int(e.size))
 	n, err := e.readAt(r, b, 0)
 	if n != len(b) || err != nil && !errors.Is(err, io.EOF) {
 		t.Fatalf("readAt(0) = %d, %v; size %d", n, err, e.size)
@@ -218,11 +219,13 @@ func TestReadEntry_Embedded(t *testing.T) {
 		if ext {
 			continue
 		}
-		// Information Length must equal L_AD (design 6.6).
-		patchRetag(im, lay.Entries["f"].Sector, feInfoLen, u64(uint64(len(data)-1)))
-		_, err := s.readEntry(icbOf(lay))
-		if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/14.6.8" {
-			t.Errorf("Section %q", ce.Section)
+		// Information Length must equal L_AD (design 6.6), on either side.
+		for _, n := range []int{len(data) - 1, len(data) + 1} {
+			patchRetag(im, lay.Entries["f"].Sector, feInfoLen, u64(uint64(n)))
+			_, err := s.readEntry(icbOf(lay))
+			if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/14.6.8" {
+				t.Errorf("information length %d: Section %q", n, ce.Section)
+			}
 		}
 	}
 }
@@ -341,9 +344,15 @@ func TestReadEntry_AEDLimit(t *testing.T) {
 		name   string
 		aeds   int // AEDs in the chain
 		filler int // type 2 descriptors in each AED besides the type 3 one
+		extra  int // more type 2 descriptors in the last AED
+		ok     bool
 	}{
-		{"AEDs", maxAEDsPerFile + 1, 0},
-		{"descriptors", maxAllocDescriptors/253 + 2, 252},
+		// Descriptors: 1 in the entry, filler+1 in each AED but the last,
+		// filler+extra in the last: aeds*(filler+1)+extra in all.
+		{"AEDs at the limit", maxAEDsPerFile, 0, 0, true},
+		{"AEDs over the limit", maxAEDsPerFile + 1, 0, 0, false},
+		{"descriptors at the limit", maxAllocDescriptors / 128, 127, 0, true},
+		{"descriptors over the limit", maxAllocDescriptors / 128, 127, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const x = 64 // first block of the chain, past the data of the file
@@ -352,22 +361,36 @@ func TestReadEntry_AEDLimit(t *testing.T) {
 				Root:    udftest.Dir{Children: []udftest.Node{udftest.File{Name: "f", Data: []byte("x")}}},
 			})
 			start := uint64(lay.PartitionStart)
-			// The entry's only short_ad becomes a continuation to block x.
-			patchRetag(im, lay.Entries["f"].Sector, feAD, udftest.ShortAD(sectorSize, 3, x))
+			// The entry's only short_ad becomes a continuation to block x;
+			// the file is empty, so only the descriptors matter.
+			n := lay.Entries["f"].Sector
+			im.Patch(n, feInfoLen, u64(0))
+			patchRetag(im, n, feAD, udftest.ShortAD(sectorSize, 3, x))
+			last := x + uint32(tc.aeds) - 1
 			ra := synthReaderAt{ra: im, first: start + x, gen: func(n uint64, b []byte) bool {
 				k := uint32(n - start)
-				if k >= x+uint32(tc.aeds) {
+				if k > last {
 					return false
 				}
-				var ads []byte
-				for range tc.filler {
-					ads = append(ads, udftest.ShortAD(sectorSize, 2, 0)...)
+				count := tc.filler
+				if k == last {
+					count += tc.extra
 				}
-				aedBlock(b, k, append(ads, udftest.ShortAD(sectorSize, 3, k+1)...))
+				ads := bytes.Repeat(udftest.ShortAD(sectorSize, 2, 0), count)
+				if k < last {
+					ads = append(ads, udftest.ShortAD(sectorSize, 3, k+1)...)
+				}
+				aedBlock(b, k, ads)
 				return true
 			}}
 			s := mustSpace(t, ra, im.Size())
 			_, err := s.readEntry(icbOf(lay))
+			if tc.ok {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			if ce := wantCorrupt(t, err); ce.Reason != "limit" {
 				t.Errorf("Reason %q, want limit", ce.Reason)
 			}
@@ -392,11 +415,15 @@ func terminal(loc uint32) []byte {
 
 // indirect encodes an Indirect Entry at block loc naming the ICB at block
 // to of partition 0 (ECMA-167 4/14.7).
-func indirect(loc, to uint32) []byte {
+func indirect(loc, to uint32) []byte { return indirectIn(loc, to, 0, 2*sectorSize) }
+
+// indirectIn encodes an Indirect Entry at block loc whose Indirect ICB is
+// length bytes at block to of partition ref (ECMA-167 4/14.7).
+func indirectIn(loc, to uint32, ref uint16, length uint32) []byte {
 	b := make([]byte, sectorSize)
 	binary.LittleEndian.PutUint16(b[16+4:], 4096)
 	b[16+11] = 3
-	copy(b[36:], udftest.LongAD(2*sectorSize, 0, to, 0))
+	copy(b[36:], udftest.LongAD(length, 0, to, ref))
 	udftest.Tag(desc.TagIE, tagVersion, loc, b, 52-16)
 	return b
 }
@@ -433,6 +460,69 @@ func TestReadEntry_Strategy4096(t *testing.T) {
 			t.Errorf("entry at block %d size %d, want the second one", e.addr.Block, e.size)
 		}
 	})
+	t.Run("Indirect ICB of length 0 ends", func(t *testing.T) {
+		im, lay, s := fileImage(t, f, false)
+		b := chainBlock(lay, 0) + 1
+		im.SetSector(uint64(lay.PartitionStart)+uint64(b), indirectIn(b, chainBlock(lay, 1), 0, 0))
+		e := mustEntry(t, s, icbOf(lay))
+		if e.addr.Block != chainBlock(lay, 0) {
+			t.Errorf("entry at block %d, want the first one", e.addr.Block)
+		}
+	})
+	t.Run("unrecorded target ICB ends", func(t *testing.T) {
+		// ECMA-167 4/8.10 Note 12: an Indirect Entry does not imply that
+		// the ICB it names is recorded.
+		im, lay, s := fileImage(t, f, false)
+		im.SetSector(lay.Entries["f"].Chain[2], nil)
+		e := mustEntry(t, s, icbOf(lay))
+		if e.addr.Block != chainBlock(lay, 1) {
+			t.Errorf("entry at block %d, want the second one", e.addr.Block)
+		}
+	})
+	t.Run("unrecorded first ICB fails", func(t *testing.T) {
+		im, lay, s := fileImage(t, f, false)
+		im.SetSector(lay.Entries["f"].Chain[0], nil)
+		_, err := s.readEntry(icbOf(lay))
+		wantCorrupt(t, err)
+	})
+	t.Run("Terminal Entry verified", func(t *testing.T) {
+		im, lay, s := fileImage(t, f, false)
+		b := chainBlock(lay, 2) + 1
+		im.SetSector(uint64(lay.PartitionStart)+uint64(b), terminal(b+1)) // wrong Tag Location
+		_, err := s.readEntry(icbOf(lay))
+		if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/7.2.8" {
+			t.Errorf("Section %q", ce.Section)
+		}
+	})
+	t.Run("end of the partition ends", func(t *testing.T) {
+		im, lay := buildImage(t, udftest.Spec{
+			Sectors: 1000, Root: udftest.Dir{Children: []udftest.Node{func() udftest.File { g := f; g.Name = "f"; return g }()}},
+		})
+		s := mustSpace(t, im, im.Size())
+		end := lay.PartitionLength - 1
+		moveEntry(im, lay.Entries["f"].Chain[2], uint64(lay.PartitionStart)+uint64(end), end)
+		b := chainBlock(lay, 1) + 1
+		im.SetSector(uint64(lay.PartitionStart)+uint64(b), indirect(b, end))
+		e := mustEntry(t, s, icbOf(lay))
+		if e.addr.Block != end || e.size != f.Size {
+			t.Errorf("entry at block %d size %d, want block %d", e.addr.Block, e.size, end)
+		}
+	})
+	t.Run("end of the Metadata File ends", func(t *testing.T) {
+		im, lay, s := fileImage(t, f, true)
+		loc := lay.Entries["f"]
+		end := lay.MetadataBlocks - 1
+		moveEntry(im, loc.Chain[2], lay.PartitionSector(1, end), end)
+		b := loc.Block + 3 // after the second direct entry
+		im.SetSector(loc.Chain[1]+1, indirectIn(b, end, 1, 2*sectorSize))
+		e := mustEntry(t, s, icbOf(lay))
+		if e.addr != (desc.LBAddr{Block: end, Partition: 1}) || e.size != f.Size {
+			t.Errorf("entry at %+v size %d, want metadata block %d", e.addr, e.size, end)
+		}
+		if got := readAll(t, e, im); !bytes.Equal(got, f.Content()) {
+			t.Error("data differs")
+		}
+	})
 	t.Run("other descriptor after an entry", func(t *testing.T) {
 		im, lay, s := fileImage(t, f, false)
 		b := chainBlock(lay, 1) + 1
@@ -442,6 +532,14 @@ func TestReadEntry_Strategy4096(t *testing.T) {
 		_, err := s.readEntry(icbOf(lay))
 		wantCorrupt(t, err)
 	})
+}
+
+// moveEntry copies the entry in sector from to sector to, with Tag
+// Location loc.
+func moveEntry(im *udftest.Image, from, to uint64, loc uint32) {
+	b := im.Sector(from)
+	udftest.Tag(binary.LittleEndian.Uint16(b), tagVersion, loc, b, int(binary.LittleEndian.Uint16(b[10:])))
+	im.SetSector(to, b)
 }
 
 func TestReadEntry_Strategy4096Loop(t *testing.T) {
@@ -454,36 +552,49 @@ func TestReadEntry_Strategy4096Loop(t *testing.T) {
 }
 
 func TestReadEntry_Strategy4096Limit(t *testing.T) {
-	const x = 64 // first block of the synthesized chain
-	hops := maxStrategy4096Hops + 1
-	im, lay := buildImage(t, udftest.Spec{
-		Sectors: uint64(288 + x + 2*hops + 64),
-		Root: udftest.Dir{Children: []udftest.Node{
-			udftest.File{Name: "f", Data: []byte("x"), Strategy4096: 1},
-		}},
-	})
-	start := uint64(lay.PartitionStart)
-	last := chainBlock(lay, 1)
-	im.SetSector(start+uint64(last)+1, indirect(last+1, x))
-	entry := im.Sector(lay.Entries["f"].Chain[1])
-	crcLen := int(binary.LittleEndian.Uint16(entry[10:]))
-	ra := synthReaderAt{ra: im, first: start + x, gen: func(n uint64, b []byte) bool {
-		k := uint32(n - start)
-		if k >= x+2*uint32(hops) {
-			return false
+	// The builder chain has one Indirect Entry and the patched Terminal
+	// Entry a second; n synthesized ICBs add n-1 more: n+1 in all.
+	for _, tc := range []struct {
+		n  int
+		ok bool
+	}{{maxStrategy4096Hops - 1, true}, {maxStrategy4096Hops, false}} {
+		const x = 64 // first block of the synthesized chain
+		im, lay := buildImage(t, udftest.Spec{
+			Sectors: uint64(288 + x + 2*tc.n + 64),
+			Root: udftest.Dir{Children: []udftest.Node{
+				udftest.File{Name: "f", Data: []byte("x"), Strategy4096: 1},
+			}},
+		})
+		start := uint64(lay.PartitionStart)
+		last := chainBlock(lay, 1)
+		im.SetSector(start+uint64(last)+1, indirect(last+1, x))
+		entry := im.Sector(lay.Entries["f"].Chain[1])
+		crcLen := int(binary.LittleEndian.Uint16(entry[10:]))
+		end := x + 2*uint32(tc.n) // first block after the synthesized ICBs
+		ra := synthReaderAt{ra: im, first: start + x, gen: func(n uint64, b []byte) bool {
+			k := uint32(n - start)
+			switch {
+			case k >= end-1: // the block after the last direct entry is unrecorded
+				return false
+			case (k-x)%2 == 0:
+				copy(b, entry)
+				udftest.Tag(desc.TagFE, tagVersion, k, b, crcLen)
+			default:
+				copy(b, indirect(k, k+1))
+			}
+			return true
+		}}
+		s := mustSpace(t, ra, im.Size())
+		e, err := s.readEntry(icbOf(lay))
+		if tc.ok {
+			if err != nil || e.addr.Block != end-2 {
+				t.Errorf("%d Indirect Entries: %v, want the entry at block %d", tc.n+1, err, end-2)
+			}
+			continue
 		}
-		if (k-x)%2 == 0 {
-			copy(b, entry)
-			udftest.Tag(desc.TagFE, tagVersion, k, b, crcLen)
-		} else {
-			copy(b, indirect(k, k+1))
+		if ce := wantCorrupt(t, err); ce.Reason != "limit" {
+			t.Errorf("Reason %q, want limit", ce.Reason)
 		}
-		return true
-	}}
-	s := mustSpace(t, ra, im.Size())
-	_, err := s.readEntry(icbOf(lay))
-	if ce := wantCorrupt(t, err); ce.Reason != "limit" {
-		t.Errorf("Reason %q, want limit", ce.Reason)
 	}
 }
 
@@ -629,8 +740,8 @@ func TestReadEntry_ExtInfoTransformed(t *testing.T) {
 	}{
 		{"info beyond extent", 0, sectorSize, 2 * sectorSize, false},
 		{"info below recorded", 0, sectorSize, 100, false},
-		{"recorded shorter, info equal", 0, 100, 100, true},
-		{"not recorded, info ignored", 1, 0, 5 * sectorSize, true},
+		{"recorded and info equal", 0, sectorSize, sectorSize, true},
+		{"not recorded, info counts", 1, 0, 5 * sectorSize, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			im, lay, s := fileImage(t, f, false)
@@ -681,13 +792,65 @@ func TestReadEntry_FileTypes(t *testing.T) {
 }
 
 func TestReadEntry_AEDPartition(t *testing.T) {
-	// A long_ad of type 3 must name the partition of the descriptor that
-	// holds it (UDF 2.50 2.3.10 NOTE).
 	f := udftest.File{Pattern: pattern, Size: 4 * sectorSize, ExtentBytes: sectorSize, AEDEvery: 2, Form: udftest.FormLong}
-	im, lay, s := fileImage(t, f, false)
-	patchRetag(im, lay.Entries["f"].Sector, feAD+2*16+8, []byte{1, 0})
-	_, err := s.readEntry(icbOf(lay))
-	if ce := wantCorrupt(t, err); ce.Section != "UDF 2.50 2.3.10" {
-		t.Errorf("Section %q", ce.Section)
+	t.Run("metadata volume", func(t *testing.T) {
+		// A type 3 descriptor identifies an extent in the partition it is
+		// recorded in (UDF 2.50 2.3.10 NOTE on Metadata Partition Maps).
+		im, lay, s := fileImage(t, f, true)
+		patchRetag(im, lay.Entries["f"].Sector, feAD+2*16+8, []byte{0, 0})
+		_, err := s.readEntry(icbOf(lay))
+		if ce := wantCorrupt(t, err); ce.Section != "UDF 2.50 2.3.10" {
+			t.Errorf("Section %q", ce.Section)
+		}
+	})
+	t.Run("physical volume", func(t *testing.T) {
+		// Without one the long_ad names its partition (ECMA-167 4/14.14.2).
+		im, lay, s := fileImage(t, f, false)
+		patchRetag(im, lay.Entries["f"].Sector, feAD+2*16+8, []byte{1, 0})
+		_, err := s.readEntry(icbOf(lay))
+		if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 3/8.8" {
+			t.Errorf("Section %q", ce.Section)
+		}
+	})
+}
+
+func TestReadEntry_InfoInsideLastExtent(t *testing.T) {
+	for _, tc := range []struct{ size, info int64 }{
+		{2*sectorSize + 10, 2*sectorSize + 5},
+		{2*sectorSize + 10, sectorSize},
+		{2*sectorSize + 10, 100},
+		{2*sectorSize + 10, 1},
+		{2 * sectorSize, 3000},
+		{2 * sectorSize, 0},
+	} {
+		f := udftest.File{Pattern: pattern, Size: tc.size}
+		im, lay, s := fileImage(t, f, false)
+		patchRetag(im, lay.Entries["f"].Sector, feInfoLen, u64(uint64(tc.info)))
+		e := mustEntry(t, s, icbOf(lay))
+		if e.size != tc.info || tc.info > 0 && len(e.ext) != 1 {
+			t.Fatalf("info %d of %d: size %d, extents %+v", tc.info, tc.size, e.size, e.ext)
+		}
+		if got := readAll(t, e, im); !bytes.Equal(got, f.Content()[:tc.info]) {
+			t.Errorf("info %d of %d: data differs", tc.info, tc.size)
+		}
+	}
+}
+
+func TestBlockAt_InsideExtent(t *testing.T) {
+	f := udftest.File{Pattern: pattern, Size: 5 * sectorSize, ExtentBytes: 3 * sectorSize}
+	_, lay, s := fileImage(t, f, false)
+	e := mustEntry(t, s, icbOf(lay))
+	first := uint32(lay.Entries["f"].DataSectors[0] - uint64(lay.PartitionStart))
+	second := uint32(lay.Entries["f"].DataSectors[1] - uint64(lay.PartitionStart))
+	for _, tc := range []struct {
+		off  int64
+		want uint32
+	}{{0, first}, {sectorSize + 40, first + 1}, {3*sectorSize - 1, first + 2}, {3 * sectorSize, second}, {4*sectorSize + 7, second + 1}} {
+		if b, ok := e.blockAt(tc.off); !ok || b != tc.want {
+			t.Errorf("blockAt(%d) = %d %v, want %d", tc.off, b, ok, tc.want)
+		}
+	}
+	if _, ok := e.blockAt(5 * sectorSize); ok {
+		t.Error("blockAt(size) ok")
 	}
 }

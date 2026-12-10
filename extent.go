@@ -15,8 +15,8 @@ import (
 // extent is one piece of the data space of a file (ECMA-167 4/12, 4/8.8.2):
 // length bytes from byte off of the file, recorded from byte pos of the
 // image, or reading as zeros when pos is -1 (an extent not recorded,
-// 4/14.14.1.1, UDF 2.50 5.4, or the unrecorded rest of an ext_ad,
-// 4/14.14.3.2). block is the logical block, within the partition the
+// 4/14.14.1.1, UDF 2.50 5.4, or a run of the Metadata File that is not
+// allocated, UDF 2.50 2.2.13). block is the logical block, within the partition the
 // extent is in, of the byte at off: the Tag Location of a descriptor
 // recorded there (4/7.2.8), which in the metadata partition is the
 // metadata block (UDF 2.50 2.3.10 NOTE); it is 0 when pos is -1.
@@ -61,9 +61,11 @@ func (e *entry) blockAt(off int64) (block uint32, ok bool) {
 // one r.ReadAt, and pieces not recorded are zero filled (ECMA-167 4/12;
 // UDF 2.50 5.4). The data of a real-time file (type 249) is not read: UDF
 // 2.50 2.3.5.2.1 forbids access without its special commands
-// (*UnsupportedError). A read that r ends early is a *CorruptError with Err
-// io.ErrUnexpectedEOF (the image is shorter than its partitions); other
-// reader errors are returned wrapped and do not match ErrCorrupt.
+// (*UnsupportedError). A read that r ends early, with or without an
+// error, is a *CorruptError with Err io.ErrUnexpectedEOF: the image ends
+// before the volume space it records (ECMA-167 3/8.7, a truncated image,
+// design 6.2); other reader errors are returned wrapped and do not match
+// ErrCorrupt.
 func (e *entry) readAt(r io.ReaderAt, p []byte, off int64) (int, error) {
 	if e.fileType == fileTypeRealTime {
 		return 0, &UnsupportedError{Feature: "real-time file data", Section: "UDF 2.50 2.3.5.2.1"}
@@ -95,7 +97,7 @@ func (e *entry) read(r io.ReaderAt, p []byte, off int64) (int, error) {
 	}
 	n := 0
 	for i := findExtent(e.ext, off); n < len(p); i++ {
-		if i == len(e.ext) { // unreachable: readEntry makes the extents cover the size
+		if i == len(e.ext) { // readEntry keeps the extent holding byte size-1, so this never happens
 			return n, udferr.Corrupt("file data", "ECMA-167 4/14.9.10", "the extents end before the information length")
 		}
 		x := e.ext[i]
@@ -120,9 +122,10 @@ func (e *entry) read(r io.ReaderAt, p []byte, off int64) (int, error) {
 func dataError(err error, pos int64, got, want int) error {
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return &udferr.CorruptError{
-			Structure: "file data", Section: "ECMA-167 4/12", Offset: pos,
-			Reason: "short read of " + strconv.Itoa(got) + " of " + strconv.Itoa(want) + " bytes",
-			Err:    io.ErrUnexpectedEOF,
+			Structure: "file data", Section: "ECMA-167 3/8.7", Offset: pos,
+			Reason: "short read of " + strconv.Itoa(got) + " of " + strconv.Itoa(want) +
+				" bytes: the image ends before the volume space (truncated image)",
+			Err: io.ErrUnexpectedEOF,
 		}
 	}
 	return fmt.Errorf("udf: read at %d: %w", pos, err)
