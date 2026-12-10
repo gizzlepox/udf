@@ -34,7 +34,7 @@ const (
 // pmap is the partition whose partition reference number is its index in
 // the partition maps of the Logical Volume Descriptor (ECMA-167 3/8.8,
 // 3/10.6.13). start and length are the Partition Starting Location and
-// Partition Length of the physical partition (3/10.5.9, 3/10.5.10): the
+// Partition Length of the physical partition (3/10.5.8, 3/10.5.9): the
 // partition of a Type 1 map, or for a Metadata Partition Map the partition
 // it is recorded on.
 type pmap struct {
@@ -283,7 +283,7 @@ func (s *space) pmapOf(ref uint16) (pmap, error) {
 }
 
 // rangeError is the *CorruptError of n blocks from block b that do not lie
-// inside partition ref of length blocks (ECMA-167 3/8.8.1, 3/10.5.10).
+// inside partition ref of length blocks (ECMA-167 3/8.8.1, 3/10.5.9).
 func rangeError(ref uint16, b uint32, n, length uint64) error {
 	return udferr.Corrupt("partition", "ECMA-167 3/8.8.1",
 		strconv.FormatUint(n, 10)+" blocks from block "+strconv.FormatUint(uint64(b), 10)+
@@ -385,55 +385,60 @@ func (s *space) sectorOfFile(ref uint16, b uint32, mirror bool) (uint64, error) 
 // readDescriptor reads logical block b of partition ref and runs check on
 // it with the expected Tag Location b: the logical block number within the
 // partition, which in the metadata partition is the metadata block (ECMA-167
-// 4/7.2.8; UDF 2.50 2.3.10 NOTE). A failure is a *CorruptError carrying the
-// block's offset; a not allocated metadata block reads as zeros and fails
-// the check. In the metadata partition with the Duplicate Metadata Flag
-// set, a block that fails is read again through the Mirror File and checked
-// again (UDF 2.50 2.2.13, design 6.4); both failing is a *CorruptError for
-// what at UDF 2.50 2.2.13 joining both causes. With the flag clear the
-// mirror shares the blocks and there is no retry. Reader errors other than
-// the end of the image are returned as they are; what and section name the
-// structure in read errors.
+// 4/7.2.8; UDF 2.50 2.3.10 NOTE). A failed check is a *CorruptError carrying
+// the block's offset; a not allocated metadata block reads as zeros and
+// fails the check. In the metadata partition with the Duplicate Metadata
+// Flag set, a block that was located and read but fails the check is read
+// again through the Mirror File and checked again (UDF 2.50 2.2.13, design
+// 6.4); both failing is a *CorruptError for what at UDF 2.50 2.2.13 joining
+// both causes. With the flag clear the mirror shares the blocks and there is
+// no retry. A block that cannot be located (out of range) or read (reader
+// error, end of the image) is returned as that error, without a retry; what
+// and section name the structure in read errors.
 func (s *space) readDescriptor(ref uint16, b uint32, what, section string, check func(blk []byte, loc uint32) error) ([]byte, error) {
-	blk, off, err := s.readChecked(ref, b, false, what, section, check)
-	if err == nil || !isCorrupt(err) {
-		return blk, err
-	}
-	m := s.meta
-	if m == nil || ref != m.ref || !m.duplicate || m.mirrorOnly || m.mirror == nil {
+	blk, off, err := s.readBlock(ref, b, false, what, section)
+	if err != nil {
 		return nil, err
 	}
-	mblk, _, merr := s.readChecked(ref, b, true, what, section, check)
-	if merr == nil || !isCorrupt(merr) {
-		return mblk, merr
+	cerr := check(blk, b)
+	if cerr == nil {
+		return blk, nil
+	}
+	cerr = udferr.WithOffset(cerr, off)
+	m := s.meta
+	if m == nil || ref != m.ref || !m.duplicate || m.mirrorOnly || m.mirror == nil {
+		return nil, cerr
+	}
+	mblk, moff, merr := s.readBlock(ref, b, true, what, section)
+	if merr == nil {
+		if merr = check(mblk, b); merr == nil {
+			return mblk, nil
+		}
+		merr = udferr.WithOffset(merr, moff)
+	} else if !isCorrupt(merr) {
+		return nil, merr
 	}
 	return nil, &udferr.CorruptError{
 		Structure: what, Section: "UDF 2.50 2.2.13", Offset: off,
 		Reason: "metadata block " + strconv.FormatUint(uint64(b), 10) +
 			" fails verification in the Metadata File and in the Metadata Mirror File",
-		Err: errors.Join(err, merr),
+		Err: errors.Join(cerr, merr),
 	}
 }
 
-// readChecked reads and checks one block of partition ref, through the
-// Mirror File when mirror is set. It also returns the block's byte offset,
-// -1 when unknown or not allocated.
-func (s *space) readChecked(ref uint16, b uint32, mirror bool, what, section string, check func(blk []byte, loc uint32) error) ([]byte, int64, error) {
+// readBlock locates and reads one block of partition ref, through the
+// Mirror File when mirror is set; a not allocated metadata block reads as
+// zeros. It also returns the block's byte offset, -1 when not allocated.
+func (s *space) readBlock(ref uint16, b uint32, mirror bool, what, section string) ([]byte, int64, error) {
 	n, zero, err := s.locate(ref, b, mirror)
 	if err != nil {
 		return nil, -1, err
 	}
-	blk, off := make([]byte, sectorSize), int64(-1)
-	if !zero {
-		off = offsetOf(n)
-		if blk, err = s.vol.rd.readSectors(n, 1, what, section); err != nil {
-			return nil, off, err
-		}
+	if zero {
+		return make([]byte, sectorSize), -1, nil
 	}
-	if err := check(blk, b); err != nil {
-		return nil, off, udferr.WithOffset(err, off)
-	}
-	return blk, off, nil
+	blk, err := s.vol.rd.readSectors(n, 1, what, section)
+	return blk, offsetOf(n), err
 }
 
 // readBlocks reads n consecutive logical blocks from block b of partition

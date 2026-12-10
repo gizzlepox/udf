@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gizzlepox/udf/internal/desc"
@@ -478,8 +479,8 @@ func TestSpace_MetadataAEDRejected(t *testing.T) {
 	}
 	m := v.lvd.Maps[1].Metadata
 	_, err = loadMetadataFile(v, pmap{kind: pmapPhysical, start: lay.PartitionStart, length: lay.PartitionLength}, m.File, fileTypeMetadata)
-	if ce := wantCorrupt(t, err); ce.Section != "UDF 2.50 2.2.13.1" {
-		t.Errorf("section %q, want UDF 2.50 2.2.13.1", ce.Section)
+	if ce := wantCorrupt(t, err); ce.Section != "UDF 2.50 2.2.13.1" || !strings.Contains(ce.Reason, "has type 3") {
+		t.Errorf("section %q reason %q, want UDF 2.50 2.2.13.1 naming type 3", ce.Section, ce.Reason)
 	}
 	s, err := newSpace(v)
 	if err != nil {
@@ -663,4 +664,87 @@ func (f failAt) ReadAt(p []byte, off int64) (int, error) {
 		return 0, errBoom
 	}
 	return f.r.ReadAt(p, off)
+}
+
+func TestSpace_MetadataExtentAtPartitionEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra uint32
+		ok    bool
+	}{{"ends at the partition end", 0, true}, {"one block beyond", 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			im, lay := buildImage(t, metaSpec(true))
+			n := uint64(lay.PartitionStart + lay.MetadataFile)
+			ad := metaEntryAD(im, n)
+			putU32(im, n, ad+4, lay.PartitionLength-lay.MetadataRuns[0].Blocks+tc.extra)
+			im.Retag(n, 0)
+			v, err := openVolume(t, im, im.Size())
+			if err != nil {
+				t.Fatal(err)
+			}
+			phys := pmap{kind: pmapPhysical, start: lay.PartitionStart, length: lay.PartitionLength}
+			runs, err := loadMetadataFile(v, phys, lay.MetadataFile, fileTypeMetadata)
+			if tc.ok {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := uint64(lay.PartitionStart + lay.PartitionLength - lay.MetadataRuns[0].Blocks); runs[0].sector != want {
+					t.Errorf("first run at sector %d, want %d", runs[0].sector, want)
+				}
+				return
+			}
+			if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 3/8.8.1" {
+				t.Errorf("section %q, want ECMA-167 3/8.8.1", ce.Section)
+			}
+		})
+	}
+}
+
+func TestSpace_MetadataEntryBeyondPartition(t *testing.T) {
+	im, lay := buildImage(t, metaSpec(true))
+	v, err := openVolume(t, im, im.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+	phys := pmap{kind: pmapPhysical, start: lay.PartitionStart, length: lay.PartitionLength}
+	_, err = loadMetadataFile(v, phys, lay.PartitionLength, fileTypeMirror)
+	if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 3/8.8.1" {
+		t.Errorf("section %q, want ECMA-167 3/8.8.1", ce.Section)
+	}
+	if _, err := loadMetadataFile(v, phys, lay.PartitionLength-1, fileTypeMirror); err != nil {
+		t.Errorf("mirror entry at the last block: %v", err)
+	}
+}
+
+func TestSpace_MirrorEntryDamaged(t *testing.T) {
+	im, lay := buildImage(t, metaSpec(true))
+	im.SetSector(uint64(lay.PartitionStart+lay.MirrorFile), nil)
+	main := lay.PartitionSector(1, lay.FSDBlock)
+	damage(im, main)
+	s := mustSpace(t, im, im.Size())
+	if s.meta.mirrorOnly || s.meta.mirror != nil || len(s.meta.main) == 0 {
+		t.Fatalf("mirrorOnly %v mirror %v main %v, want the Metadata File only", s.meta.mirrorOnly, s.meta.mirror, s.meta.main)
+	}
+	_, err := readFSD(s, 1, lay.FSDBlock)
+	ce := wantCorrupt(t, err)
+	if ce.Section != "ECMA-167 4/7.2.6" || ce.Offset != int64(main)*sectorSize {
+		t.Errorf("%v, want the CRC failure of the main copy", err)
+	}
+	_, err = s.sectorOfMirror(1, lay.FSDBlock)
+	wantCorrupt(t, err)
+	if _, err := s.readDescriptor(1, lay.Entries["."].Block, "File Entry", "ECMA-167 4/14.9", checkEntry); err != nil {
+		t.Errorf("root entry: %v", err)
+	}
+}
+
+// A block that cannot be located in the Metadata File is not retried
+// through the mirror: the range error is returned unchanged.
+func TestSpace_RangeErrorNotRetried(t *testing.T) {
+	im, lay := buildImage(t, metaSpec(true))
+	s := mustSpace(t, im, im.Size())
+	_, err := readFSD(s, 1, lay.MetadataBlocks)
+	ce := wantCorrupt(t, err)
+	if ce.Err != nil || !strings.Contains(ce.Reason, "beyond the Metadata File") {
+		t.Errorf("%v, want the unchanged range error", err)
+	}
 }
