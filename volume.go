@@ -3,7 +3,6 @@ package udf
 import (
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -40,6 +39,7 @@ type volume struct {
 	rd          *reader
 	anchor      uint64 // sector of the anchor used
 	usedReserve bool   // the Reserve VDS was read (3/8.4.2.2)
+	truncated   bool   // a partition extends past the end of the image (design 6.2)
 	pvd         desc.PVD
 	lvd         desc.LVD
 	pds         map[uint16]desc.PD // by partition number
@@ -115,8 +115,11 @@ func readVolume(rd *reader) (*volume, error) {
 // map on another volume, is a multi-volume set (ECMA-167 3/8.6). The
 // Partition Descriptor of every partition a Type 1 or Metadata Partition Map
 // references (present, checked by readSequence) must have contents +NSR02 or
-// +NSR03 (3/10.5.5) and lie inside the image (3/8.7). Other map types are
-// left to the partition layer.
+// +NSR03 (3/10.5.5). A partition that extends past the end of the image
+// (3/8.7, 3/10.5.8, 3/10.5.9) does not fail the volume: it marks the image
+// truncated, and every read of a sector past the end fails with a
+// *CorruptError wrapping io.ErrUnexpectedEOF, so files inside the image stay
+// readable (design 6.2). Other map types are left to the partition layer.
 func (v *volume) checkPartitions() error {
 	multi := &UnsupportedError{Feature: "multi-volume set", Section: "ECMA-167 3/8.6"}
 	if v.pvd.VolSeq != 1 {
@@ -133,15 +136,8 @@ func (v *volume) checkPartitions() error {
 		if !pd.Contents.Is("+NSR02") && !pd.Contents.Is("+NSR03") {
 			return &UnsupportedError{Feature: "partition contents", Section: "ECMA-167 3/10.5.5"}
 		}
-		if end := uint64(pd.Start) + uint64(pd.Length); end > v.rd.sectors {
-			return &udferr.CorruptError{
-				Structure: "Partition Descriptor", Section: "ECMA-167 3/8.7",
-				Offset: offsetOf(uint64(pd.Tag.Location)),
-				Reason: "partition " + strconv.Itoa(int(pd.Number)) + " ends at sector " +
-					strconv.FormatUint(end, 10) + ", the image has " + strconv.FormatUint(v.rd.sectors, 10) +
-					" sectors (truncated image)",
-				Err: io.ErrUnexpectedEOF,
-			}
+		if uint64(pd.Start)+uint64(pd.Length) > v.rd.sectors {
+			v.truncated = true
 		}
 	}
 	return nil

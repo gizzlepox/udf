@@ -962,14 +962,19 @@ func TestLVD_ForeignDomain(t *testing.T) {
 	}
 }
 
+// A partition that extends past the end of the image does not fail the
+// volume: the image is truncated, the volume is recorded as such, and reads
+// past the end fail on their own (design 6.2).
 func TestVolume_Truncated(t *testing.T) {
 	for _, name := range fixtureNames {
 		t.Run(name, func(t *testing.T) {
 			im := openFixture(t, name)
-			_, err := openVolume(t, im, im.Size/2)
-			ce := wantCorrupt(t, err)
-			if ce.Structure != "Partition Descriptor" || !errors.Is(err, io.ErrUnexpectedEOF) {
-				t.Errorf("error %v, want the partition bounds error", err)
+			v, err := openVolume(t, im, im.Size/2)
+			if err != nil {
+				t.Fatalf("fixture cut in half: %v", err)
+			}
+			if !v.truncated {
+				t.Error("truncated not set")
 			}
 		})
 	}
@@ -982,11 +987,16 @@ func TestVolume_Truncated(t *testing.T) {
 		if err != nil {
 			t.Fatalf("image ending at the partition end: %v", err)
 		}
-		if v.anchor != 256 {
-			t.Errorf("anchor %d", v.anchor)
+		if v.anchor != 256 || v.truncated {
+			t.Errorf("anchor %d truncated %v, want 256 false", v.anchor, v.truncated)
 		}
-		_, err = openVolume(t, im, int64(end-1)*sectorSize)
-		wantCorrupt(t, err)
+		v, err = openVolume(t, im, int64(end-1)*sectorSize)
+		if err != nil {
+			t.Fatalf("image one sector short: %v", err)
+		}
+		if !v.truncated {
+			t.Error("truncated not set")
+		}
 	})
 }
 

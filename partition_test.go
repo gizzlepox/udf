@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -746,5 +747,60 @@ func TestSpace_RangeErrorNotRetried(t *testing.T) {
 	ce := wantCorrupt(t, err)
 	if ce.Err != nil || !strings.Contains(ce.Reason, "beyond the Metadata File") {
 		t.Errorf("%v, want the unchanged range error", err)
+	}
+}
+
+// An image cut inside the partition, after the structures, opens; blocks
+// inside the image read, a block past the end fails with a CorruptError
+// wrapping io.ErrUnexpectedEOF (design 6.2).
+func TestSpace_TruncatedPartition(t *testing.T) {
+	big := int64(64 * sectorSize)
+	for _, meta := range []bool{false, true} {
+		t.Run("metadata="+strconv.FormatBool(meta), func(t *testing.T) {
+			spec := udftest.Spec{Revision: 0x0102, Root: udftest.Dir{Children: []udftest.Node{
+				udftest.File{Name: "a", Data: []byte("early")},
+				udftest.File{Name: "big", Size: big, Pattern: func(off int64) byte { return byte(off/sectorSize + 1) }},
+			}}}
+			if meta {
+				spec = udftest.Spec{Metadata: true, DuplicateMetadata: true, Root: spec.Root}
+			}
+			im, lay := buildImage(t, spec)
+			a, b := lay.Entries["a"], lay.Entries["big"]
+			cut := b.DataSectors[0] + 8 // inside big, before the partition end
+			if end := uint64(lay.PartitionStart + lay.PartitionLength); cut >= end || a.DataSectors[0] >= cut {
+				t.Fatalf("cut %d, a at %d, partition end %d", cut, a.DataSectors[0], end)
+			}
+			s := mustSpace(t, im, int64(cut)*sectorSize)
+			if !s.vol.truncated {
+				t.Error("truncated not set")
+			}
+			if meta && s.meta.mirrorOnly {
+				t.Error("Metadata File inside the image not used")
+			}
+			fsdRef := uint16(0)
+			if meta {
+				fsdRef = 1
+			}
+			if _, err := readFSD(s, fsdRef, lay.FSDBlock); err != nil {
+				t.Errorf("FSD: %v", err)
+			}
+			blk := uint32(a.DataSectors[0] - uint64(lay.PartitionStart))
+			got, err := s.readBlocks(0, blk, 1)
+			if err != nil || string(got[:5]) != "early" {
+				t.Errorf("early file: %q, %v", got[:min(len(got), 5)], err)
+			}
+			bb := uint32(b.DataSectors[0] - uint64(lay.PartitionStart))
+			if _, err := s.readBlocks(0, bb, 8); err != nil {
+				t.Errorf("big file blocks inside the image: %v", err)
+			}
+			if _, err := s.physicalRange(0, bb, big); err != nil {
+				t.Errorf("physicalRange checks the partition, not the image: %v", err)
+			}
+			_, err = s.readBlocks(0, bb, 9)
+			wantCorrupt(t, err)
+			if !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("error %v does not match io.ErrUnexpectedEOF", err)
+			}
+		})
 	}
 }
