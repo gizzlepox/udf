@@ -492,7 +492,7 @@ func (m *extentMap) recorded(part uint16, b uint32, off, length int64) error {
 			m.zero(off+done, k)
 		} else {
 			m.ext = append(m.ext, extent{
-				off: off + done, length: k, pos: offsetOf(r.sector) + in, block: b + uint32(done/sectorSize),
+				off: off + done, length: k, pos: offsetOf(r.sector) + in, block: b + uint32(done/sectorSize), meta: true,
 			})
 		}
 		done += k

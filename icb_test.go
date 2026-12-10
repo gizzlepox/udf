@@ -697,8 +697,8 @@ func TestReadEntry_MetadataExtent(t *testing.T) {
 	patchRetag(im, lay.Entries["f"].Sector, feAD+4, append(u32(at), 1, 0))
 	e := mustEntry(t, s, icbOf(lay))
 	want := []extent{
-		{off: 0, length: sectorSize, pos: int64(uint64(lay.PartitionStart)+uint64(r0.Start+at)) * sectorSize, block: at},
-		{off: sectorSize, length: 2 * sectorSize, pos: int64(uint64(lay.PartitionStart)+uint64(r1.Start)) * sectorSize, block: at + 1},
+		{off: 0, length: sectorSize, pos: int64(uint64(lay.PartitionStart)+uint64(r0.Start+at)) * sectorSize, block: at, meta: true},
+		{off: sectorSize, length: 2 * sectorSize, pos: int64(uint64(lay.PartitionStart)+uint64(r1.Start)) * sectorSize, block: at + 1, meta: true},
 	}
 	if len(e.ext) != len(want) || e.ext[0] != want[0] || e.ext[1] != want[1] {
 		t.Fatalf("extents %+v, want %+v", e.ext, want)

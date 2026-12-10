@@ -221,16 +221,48 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 	d := &directory{byName: map[string]int{}}
 	var recorded []string // recorded names of translated entries, by entry
 	fids := 0
+	retried := -1 // byte whose blocks were read again through the Metadata Mirror File
+	// repair handles a FID at byte o that fails verification with err: on
+	// a volume with the Duplicate Metadata Flag set it reads the blocks the
+	// FID can occupy again through the Metadata Mirror File, once per FID
+	// (UDF 2.50 2.2.13, design 6.4), and reports whether to parse again.
+	repair := func(o int, err error) (bool, error) {
+		if !isCorrupt(err) {
+			return false, err
+		}
+		if retried == o {
+			return false, &udferr.CorruptError{
+				Structure: "File Identifier Descriptor", Section: "UDF 2.50 2.2.13", Offset: s.dataOffset(e, o),
+				Reason: "directory byte " + strconv.Itoa(o) +
+					" fails verification in the Metadata File and in the Metadata Mirror File",
+				Err: err,
+			}
+		}
+		lo := o &^ (sectorSize - 1)
+		hi := min(len(data), (o+maxFIDSize+sectorSize-1)&^(sectorSize-1))
+		ok, merr := s.readMirror(e, data[lo:hi], int64(lo))
+		if merr != nil {
+			return false, errors.Join(err, merr)
+		}
+		if ok {
+			retried = o
+		}
+		return ok, err
+	}
 	for o := 0; o < len(data); {
 		at := s.dataOffset(e, o)
 		if data[o] == 0 {
 			if fids > 0 && isZero(data[o:]) {
 				break
 			}
-			return nil, &udferr.CorruptError{
+			again, err := repair(o, &udferr.CorruptError{
 				Structure: "File Identifier Descriptor", Section: dirSection, Offset: at,
 				Reason: "byte " + strconv.Itoa(o) + " of the directory data starts no descriptor and is not trailing zeros",
+			})
+			if !again {
+				return nil, err
 			}
+			continue
 		}
 		fids++
 		if fids > maxDirectoryEntries {
@@ -247,7 +279,12 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 		}
 		f, err := desc.ParseFID(data[o:], loc)
 		if err != nil {
-			return nil, udferr.WithOffset(err, at)
+			again, err := repair(o, udferr.WithOffset(err, at))
+			if !again {
+				return nil, err
+			}
+			fids--
+			continue
 		}
 		o += f.Size
 		if f.Characteristics&(desc.FIDParent|desc.FIDDeleted) != 0 {
@@ -297,6 +334,10 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 	}
 	return d, nil
 }
+
+// maxFIDSize is the largest File Identifier Descriptor: 38 + L_IU + L_FI
+// with a 16-bit L_IU and an 8-bit L_FI, padded to 4 bytes (ECMA-167 4/14.4).
+const maxFIDSize = (38 + 65535 + 255 + 3) &^ 3
 
 // dataOffset returns the byte offset in the image of byte o of the data of
 // e, the ICB block for embedded data, or -1 when it has none.

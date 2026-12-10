@@ -237,3 +237,47 @@ func (r nilShortReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	n, _ := r.ra.ReadAt(p[:len(p)-1], off)
 	return n, nil
 }
+
+// mirrorDir builds a metadata volume whose root directory data spans
+// several metadata blocks, with the Duplicate Metadata Flag as dup.
+func mirrorDir(t *testing.T, dup bool) (*udftest.Image, *udftest.Layout, *space, []string) {
+	t.Helper()
+	files := manyNames(120)
+	root := udftest.Dir{}
+	for _, n := range files {
+		root.Children = append(root.Children, udftest.File{Name: n, Data: []byte(n)})
+	}
+	im, lay := buildImage(t, udftest.Spec{Metadata: true, DuplicateMetadata: dup, Root: root})
+	return im, lay, mustSpace(t, im, im.Size()), files
+}
+
+func TestReadMirror(t *testing.T) {
+	im, lay, s, _ := mirrorDir(t, true)
+	e := rootEntry(t, s)
+	want := readAll(t, e, im)
+	if e.size <= 2*sectorSize || !e.ext[0].meta {
+		t.Fatalf("directory of %d bytes, extents %+v", e.size, e.ext)
+	}
+	// The second block of the directory data is lost in the Metadata File.
+	im.SetSector(lay.PartitionSector(1, e.ext[0].block+1), nil)
+	if got := readAll(t, e, im); bytes.Equal(got, want) {
+		t.Fatal("damage not visible through the Metadata File")
+	}
+	p := bytes.Repeat([]byte{0xFF}, int(e.size-100))
+	ok, err := s.readMirror(e, p, 100)
+	if !ok || err != nil || !bytes.Equal(p, want[100:]) {
+		t.Errorf("readMirror = %v, %v; data equal %v", ok, err, bytes.Equal(p, want[100:]))
+	}
+
+	// Shared allocation: the mirror is the same blocks, nothing to retry.
+	_, _, s2, _ := mirrorDir(t, false)
+	e2 := rootEntry(t, s2)
+	if ok, err := s2.readMirror(e2, make([]byte, 10), 0); ok || err != nil {
+		t.Errorf("shared allocation: readMirror = %v, %v; want false, nil", ok, err)
+	}
+	// Data in a physical partition has no mirror.
+	_, flay, ps := fileImage(t, udftest.File{Data: []byte("data")}, false)
+	if ok, err := ps.readMirror(mustEntry(t, ps, icbOf(flay)), make([]byte, 4), 0); ok || err != nil {
+		t.Errorf("physical: readMirror = %v, %v; want false, nil", ok, err)
+	}
+}

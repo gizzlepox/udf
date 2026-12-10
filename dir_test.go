@@ -978,3 +978,38 @@ func TestReadDirectory_RecordedWinsOverGenerated(t *testing.T) {
 		t.Errorf("lookup(%q) = %+v, %v; want b at block %d", made, got.icb.Location, ok, want.Block)
 	}
 }
+
+func TestReadDirectory_MirrorRecovers(t *testing.T) {
+	for _, blk := range []uint32{0, 1} { // a block with the first FIDs, a block FIDs cross into
+		t.Run(fmt.Sprintf("block %d", blk), func(t *testing.T) {
+			im, lay, s, files := mirrorDir(t, true)
+			e := rootEntry(t, s)
+			im.SetSector(lay.PartitionSector(1, e.ext[0].block+blk), nil)
+			d, err := s.readDirectory(e)
+			if err != nil {
+				t.Fatalf("readDirectory: %v", err)
+			}
+			if got := names(d); !slices.Equal(got, files) {
+				t.Errorf("names %q", got)
+			}
+		})
+	}
+	t.Run("shared allocation", func(t *testing.T) {
+		im, lay, s, _ := mirrorDir(t, false)
+		e := rootEntry(t, s)
+		im.SetSector(lay.PartitionSector(1, e.ext[0].block+1), nil)
+		_, err := s.readDirectory(e)
+		wantCorrupt(t, err)
+	})
+	t.Run("both copies damaged", func(t *testing.T) {
+		im, lay, s, _ := mirrorDir(t, true)
+		e := rootEntry(t, s)
+		b := e.ext[0].block + 1
+		im.SetSector(lay.PartitionSector(1, b), nil)
+		im.SetSector(mirrorSector(lay, b), nil)
+		_, err := s.readDirectory(e)
+		if ce := wantCorrupt(t, err); ce.Section != "UDF 2.50 2.2.13" {
+			t.Errorf("Section %q", ce.Section)
+		}
+	})
+}

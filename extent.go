@@ -25,6 +25,7 @@ type extent struct {
 	length int64
 	pos    int64 // absolute byte offset in the image; -1 reads as zeros
 	block  uint32
+	meta   bool // recorded in the metadata partition, mapped through the Metadata File
 }
 
 // findExtent returns the index of the extent holding byte off of the file,
@@ -129,4 +130,67 @@ func dataError(err error, pos int64, got, want int) error {
 		}
 	}
 	return fmt.Errorf("udf: read at %d: %w", pos, err)
+}
+
+// readMirror reads len(p) bytes of the data of e from byte off again
+// through the Metadata Mirror File, for data in the metadata partition
+// whose blocks failed verification (UDF 2.50 2.2.13, design 6.4). It
+// applies only when the Duplicate Metadata Flag is set, the Metadata File
+// entry verified and the Mirror File entry did too, and some byte of the
+// range is recorded in the metadata partition; otherwise ok is false and p
+// is unchanged. Recorded bytes in the metadata partition come from the
+// mirror copies of their metadata blocks, other bytes as readAt reads
+// them. The range must lie inside the data of e.
+func (s *space) readMirror(e *entry, p []byte, off int64) (ok bool, err error) {
+	m := s.meta
+	if m == nil || !m.duplicate || m.mirrorOnly || m.mirror == nil || e.raw.ICB.Form() == desc.FormEmbedded {
+		return false, nil
+	}
+	if off < 0 || off+int64(len(p)) > e.size {
+		return false, udferr.Corrupt("file data", "UDF 2.50 2.2.13", "mirror read outside the data")
+	}
+	end := off + int64(len(p))
+	for i := findExtent(e.ext, off); i < len(e.ext) && e.ext[i].off < end; i++ {
+		if e.ext[i].meta {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return false, nil
+	}
+	n := 0
+	for i := findExtent(e.ext, off); n < len(p); i++ {
+		x := e.ext[i]
+		in := off + int64(n) - x.off
+		q := p[n : n+int(min(int64(len(p)-n), x.length-in))]
+		if !x.meta {
+			if _, err := e.read(s.vol.rd.r, q, off+int64(n)); err != nil {
+				return false, err
+			}
+			n += len(q)
+			continue
+		}
+		for done := 0; done < len(q); {
+			at := in + int64(done)
+			b := x.block + uint32(at/sectorSize)
+			k := min(len(q)-done, int(sectorSize-at%sectorSize))
+			sec, zero, err := s.locate(m.ref, b, true)
+			if err != nil {
+				return false, err
+			}
+			if zero {
+				clear(q[done : done+k])
+			} else {
+				blk, err := s.vol.rd.readSectors(sec, 1, "Metadata Mirror File", "UDF 2.50 2.2.13")
+				if err != nil {
+					return false, err
+				}
+				copy(q[done:done+k], blk[at%sectorSize:])
+			}
+			done += k
+		}
+		n += len(q)
+	}
+	return true, nil
 }
