@@ -6,6 +6,18 @@ import (
 	"testing"
 )
 
+// distinctTimestamp returns the bytes of a type 1 timestamp whose fields all
+// differ from each other and from those of distinctTimestamp(m) for m != n,
+// and the Timestamp they encode.
+func distinctTimestamp(n uint8) ([]byte, Timestamp) {
+	tz := 60 + int(n)
+	b := timestampBytes(1, tz, 2000+int16(n), 1+n, 2+n, 3+n, 4+n, 5+n, 6+n, 7+n, 8+n)
+	return b, Timestamp{
+		TypeAndTimezone: 1<<12 | uint16(tz), Year: 2000 + int16(n), Month: 1 + n, Day: 2 + n, Hour: 3 + n,
+		Minute: 4 + n, Second: 5 + n, Centiseconds: 6 + n, HundredsOfMicroseconds: 7 + n, Microseconds: 8 + n,
+	}
+}
+
 func icbTagBytes(strategy uint16, fileType uint8, flags uint16) []byte {
 	b := make([]byte, 20)
 	le.PutUint32(b[0:], 1)
@@ -21,13 +33,14 @@ func icbTagBytes(strategy uint16, fileType uint8, flags uint16) []byte {
 
 func TestParseFSD(t *testing.T) {
 	b := make([]byte, 2048)
-	copy(b[16:], timestampBytes(1, 60, 2018, 1, 2, 3, 4, 5, 0, 0, 0))
-	le.PutUint16(b[28:], 3)
+	tsb, ts := distinctTimestamp(18)
+	copy(b[16:], tsb)
+	le.PutUint16(b[28:], 2)
 	le.PutUint16(b[30:], 3)
 	le.PutUint32(b[32:], 1)
-	le.PutUint32(b[36:], 1)
-	le.PutUint32(b[40:], 0)
-	le.PutUint32(b[44:], 0)
+	le.PutUint32(b[36:], 6)
+	le.PutUint32(b[40:], 7)
+	le.PutUint32(b[44:], 8)
 	// File Set Identifier with an overlong length byte (design 3.3 quirk 3):
 	// not decoded, so it does not matter.
 	b[304] = 16
@@ -41,7 +54,7 @@ func TestParseFSD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.Level != 3 || f.MaxLevel != 3 || f.CharsetList != 1 || f.MaxCharsetList != 1 || f.FileSetNumber != 0 || f.FileSetDescNumber != 0 {
+	if f.Level != 2 || f.MaxLevel != 3 || f.CharsetList != 1 || f.MaxCharsetList != 6 || f.FileSetNumber != 7 || f.FileSetDescNumber != 8 {
 		t.Fatalf("FSD = %+v", f)
 	}
 	if f.Root.Location != (LBAddr{2, 1}) || f.Root.Length != 2048 || f.Next.Length != 0 || f.StreamDir.Location != (LBAddr{7, 1}) {
@@ -50,7 +63,7 @@ func TestParseFSD(t *testing.T) {
 	if !f.Domain.Is("*OSTA UDF Compliant") || f.Domain.DomainFlags() != 3 {
 		t.Fatalf("Domain = %+v", f.Domain)
 	}
-	if f.Recorded.Year != 2018 {
+	if f.Recorded != ts {
 		t.Fatalf("Recorded = %+v", f.Recorded)
 	}
 	_, err = ParseFSD(b, 1)
@@ -79,9 +92,10 @@ func feBytes(loc uint32, lenEA int, ad []byte) []byte {
 	le.PutUint16(b[48:], 1)
 	le.PutUint64(b[56:], 1073565696)
 	le.PutUint64(b[64:], 524202)
-	copy(b[72:], timestampBytes(1, -2047, 2001, 1, 1, 1, 1, 1, 0, 0, 0))
-	copy(b[84:], timestampBytes(1, -2047, 2002, 1, 1, 1, 1, 1, 0, 0, 0))
-	copy(b[96:], timestampBytes(1, -2047, 2003, 1, 1, 1, 1, 1, 0, 0, 0))
+	for i, off := range []int{72, 84, 96} {
+		tsb, _ := distinctTimestamp(uint8(1 + i))
+		copy(b[off:], tsb)
+	}
 	le.PutUint32(b[108:], 1)
 	copy(b[112:], longADBytes(Recorded, 2048, 5, 0))
 	copy(b[128:], entityIDBytes(0, "*Apple Computer, Inc."))
@@ -100,16 +114,16 @@ func efeBytes(loc uint32, lenEA int, ad []byte) []byte {
 	b := make([]byte, 2048)
 	copy(b[16:], icbTagBytes(4, 5, FormLong))
 	le.PutUint32(b[36:], 0xFFFFFFFF)
-	le.PutUint32(b[40:], 0xFFFFFFFF)
+	le.PutUint32(b[40:], 0xFFFFFFFE)
 	le.PutUint32(b[44:], 0x1CE7)
 	le.PutUint16(b[48:], 2)
 	le.PutUint64(b[56:], 13725560832)
-	le.PutUint64(b[64:], 13725560832)
+	le.PutUint64(b[64:], 13725560833)
 	le.PutUint64(b[72:], 6701934)
-	copy(b[80:], timestampBytes(1, 60, 2011, 1, 1, 1, 1, 1, 0, 0, 0))
-	copy(b[92:], timestampBytes(1, 60, 2012, 1, 1, 1, 1, 1, 0, 0, 0))
-	copy(b[104:], timestampBytes(1, 60, 2013, 1, 1, 1, 1, 1, 0, 0, 0))
-	copy(b[116:], timestampBytes(1, 60, 2014, 1, 1, 1, 1, 1, 0, 0, 0))
+	for i, off := range []int{80, 92, 104, 116} {
+		tsb, _ := distinctTimestamp(uint8(11 + i))
+		copy(b[off:], tsb)
+	}
 	le.PutUint32(b[128:], 1)
 	copy(b[136:], longADBytes(Recorded, 2048, 6, 1))
 	copy(b[152:], longADBytes(Recorded, 2048, 8, 1))
@@ -143,7 +157,10 @@ func TestParseEntry_FEWithEA(t *testing.T) {
 		e.Checkpoint != 1 || e.UniqueID != 16 {
 		t.Fatalf("FE fields: %+v", e)
 	}
-	if e.Access.Year != 2001 || e.Modification.Year != 2002 || e.Attribute.Year != 2003 || e.Creation != (Timestamp{}) {
+	_, access := distinctTimestamp(1)
+	_, mod := distinctTimestamp(2)
+	_, attr := distinctTimestamp(3)
+	if e.Access != access || e.Modification != mod || e.Attribute != attr || e.Creation != (Timestamp{}) {
 		t.Fatalf("FE times: %+v %+v %+v %+v", e.Access, e.Modification, e.Attribute, e.Creation)
 	}
 	if e.EAICB.Location != (LBAddr{5, 0}) || e.StreamDir != (LongAD{}) || !e.ImplID.Is("*Apple Computer, Inc.") {
@@ -164,11 +181,15 @@ func TestParseEntry_EFEWithEA(t *testing.T) {
 	if !e.Extended || e.LenEA != 40 || e.LenAD != 32 || !bytes.Equal(e.AD, ad) {
 		t.Fatalf("EFE: Extended %v LenEA %d LenAD %d AD % x", e.Extended, e.LenEA, e.LenAD, e.AD)
 	}
-	if e.InfoLength != 13725560832 || e.ObjectSize != 13725560832 || e.BlocksRecorded != 6701934 || e.LinkCount != 2 ||
+	if e.InfoLength != 13725560832 || e.ObjectSize != 13725560833 || e.BlocksRecorded != 6701934 || e.LinkCount != 2 ||
 		e.Permissions != 0x1CE7 || e.Checkpoint != 1 || e.UniqueID != 17 || e.ICB.Form() != FormLong {
 		t.Fatalf("EFE fields: %+v", e)
 	}
-	if e.Access.Year != 2011 || e.Modification.Year != 2012 || e.Creation.Year != 2013 || e.Attribute.Year != 2014 {
+	_, access := distinctTimestamp(11)
+	_, mod := distinctTimestamp(12)
+	_, creation := distinctTimestamp(13)
+	_, attr := distinctTimestamp(14)
+	if e.Access != access || e.Modification != mod || e.Creation != creation || e.Attribute != attr || e.UID != 0xFFFFFFFF || e.GID != 0xFFFFFFFE {
 		t.Fatalf("EFE times: %+v", e)
 	}
 	if e.EAICB.Location != (LBAddr{6, 1}) || e.StreamDir.Location != (LBAddr{8, 1}) || !e.ImplID.Is("*ImgBurn") {

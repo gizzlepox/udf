@@ -61,11 +61,11 @@ func TestParsePVD_Fields(t *testing.T) {
 	copy(b[25:], "RAPUNZEL")
 	b[55] = 9
 	le.PutUint16(b[56:], 1)
-	le.PutUint16(b[58:], 1)
+	le.PutUint16(b[58:], 4)
 	le.PutUint16(b[60:], 2)
 	le.PutUint16(b[62:], 3)
 	le.PutUint32(b[64:], 1)
-	le.PutUint32(b[68:], 1)
+	le.PutUint32(b[68:], 5)
 	b[72] = 8
 	copy(b[73:], "3A7F00D2RAPUNZEL")
 	b[199] = 17
@@ -87,8 +87,8 @@ func TestParsePVD_Fields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.VDSN != 1 || p.Number != 2 || p.VolSeq != 1 || p.MaxVolSeq != 1 || p.Level != 2 || p.MaxLevel != 3 ||
-		p.CharsetList != 1 || p.MaxCharsetList != 1 || p.PredecessorLocation != 77 || p.Flags != 1 {
+	if p.VDSN != 1 || p.Number != 2 || p.VolSeq != 1 || p.MaxVolSeq != 4 || p.Level != 2 || p.MaxLevel != 3 ||
+		p.CharsetList != 1 || p.MaxCharsetList != 5 || p.PredecessorLocation != 77 || p.Flags != 1 {
 		t.Fatalf("numeric fields: %+v", p)
 	}
 	if p.VolumeID[0] != 8 || string(p.VolumeID[1:9]) != "RAPUNZEL" || p.VolumeID[31] != 9 {
@@ -290,8 +290,8 @@ func lvidBytes(np uint32, liu uint32) []byte {
 	b := make([]byte, 2048)
 	copy(b[16:], timestampBytes(1, 60, 2019, 3, 4, 5, 6, 7, 0, 0, 0))
 	le.PutUint32(b[28:], 1)
-	le.PutUint32(b[32:], 0)
-	le.PutUint32(b[36:], 0)
+	le.PutUint32(b[32:], 6144)
+	le.PutUint32(b[36:], 21)
 	le.PutUint64(b[40:], 1234) // Logical Volume Contents Use: next Unique ID
 	le.PutUint32(b[72:], np)
 	le.PutUint32(b[76:], liu)
@@ -315,7 +315,7 @@ func TestParseLVID_ImplUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.IntegrityType != 1 || l.NumPartitions != 2 || l.ImplUseLength != 46 {
+	if l.IntegrityType != 1 || l.NumPartitions != 2 || l.ImplUseLength != 46 || l.Next != (ExtentAD{6144, 21}) {
 		t.Fatalf("LVID = %+v", l)
 	}
 	if !reflect.DeepEqual(l.FreeSpace, []uint32{100, 101}) || !reflect.DeepEqual(l.Size, []uint32{9520000, 9520001}) {

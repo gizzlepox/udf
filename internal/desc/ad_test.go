@@ -61,9 +61,9 @@ func TestParseADs_Forms(t *testing.T) {
 		t.Fatalf("short: done %v err %v", done, err)
 	}
 	wantShort := []AD{
-		{Type: Recorded, Length: 1<<30 - 2048, Block: 10, Recorded: 1<<30 - 2048},
-		{Type: NotAllocated, Length: 4096, Block: 0, Recorded: 4096},
-		{Type: Recorded, Length: 100, Block: 20, Recorded: 100},
+		{Type: Recorded, Length: 1<<30 - 2048, Block: 10, Recorded: 1<<30 - 2048, Info: 1<<30 - 2048},
+		{Type: NotAllocated, Length: 4096, Block: 0, Recorded: 0, Info: 4096},
+		{Type: Recorded, Length: 100, Block: 20, Recorded: 100, Info: 100},
 	}
 	if !reflect.DeepEqual(ads, wantShort) {
 		t.Fatalf("short = %+v", ads)
@@ -75,21 +75,21 @@ func TestParseADs_Forms(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantLong := []AD{
-		{Type: Recorded, Length: 1<<30 - 2048, Block: 300, Partition: 0, HasPartition: true, Recorded: 1<<30 - 2048},
-		{Type: AllocatedNotRecorded, Length: 2048, Block: 400, Partition: 1, HasPartition: true, Recorded: 2048},
+		{Type: Recorded, Length: 1<<30 - 2048, Block: 300, Partition: 0, HasPartition: true, Recorded: 1<<30 - 2048, Info: 1<<30 - 2048},
+		{Type: AllocatedNotRecorded, Length: 2048, Block: 400, Partition: 1, HasPartition: true, Recorded: 0, Info: 2048},
 	}
 	if !reflect.DeepEqual(ads, wantLong) {
 		t.Fatalf("long = %+v", ads)
 	}
 
-	ext := cat(extADBytes(Recorded, 8192, 2048, 8192, 50, 3), extADBytes(AllocatedNotRecorded, 2048, 0, 2048, 60, 3))
+	ext := cat(extADBytes(Recorded, 8192, 2048, 8192, 50, 3), extADBytes(AllocatedNotRecorded, 2048, 512, 2048, 60, 3))
 	ads, _, err = ParseADs(ext, FormExt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantExt := []AD{
-		{Type: Recorded, Length: 8192, Block: 50, Partition: 3, HasPartition: true, Recorded: 2048},
-		{Type: AllocatedNotRecorded, Length: 2048, Block: 60, Partition: 3, HasPartition: true, Recorded: 0},
+		{Type: Recorded, Length: 8192, Block: 50, Partition: 3, HasPartition: true, Recorded: 2048, Info: 8192},
+		{Type: AllocatedNotRecorded, Length: 2048, Block: 60, Partition: 3, HasPartition: true, Recorded: 0, Info: 2048},
 	}
 	if !reflect.DeepEqual(ads, wantExt) {
 		t.Fatalf("ext = %+v", ads)
@@ -137,11 +137,34 @@ func TestParseADs_PartialDescriptor(t *testing.T) {
 	wantCorrupt(t, err, "ECMA-167 4/14.14")
 }
 
-func TestParseADs_ExtLengths(t *testing.T) {
+func TestParseADs_ExtRecordedBeyondLength(t *testing.T) {
 	_, _, err := ParseADs(extADBytes(Recorded, 2048, 4096, 2048, 1, 0), FormExt)
 	wantCorrupt(t, err, "ECMA-167 4/14.14.3")
-	_, _, err = ParseADs(extADBytes(Recorded, 2048, 2048, 2049, 1, 0), FormExt)
-	wantCorrupt(t, err, "ECMA-167 4/14.14.3")
+}
+
+func TestParseADs_ExtInfoBeyondLength(t *testing.T) {
+	// A compressed extent: 2048 bytes recorded hold 10000 bytes of
+	// information (4/14.14.3.3, Note 46). It decodes; rejecting transformed
+	// data is the ICB layer's decision.
+	ads, _, err := ParseADs(extADBytes(Recorded, 2048, 2048, 10000, 1, 0), FormExt)
+	if err != nil {
+		t.Fatalf("Information Length above Extent Length rejected: %v", err)
+	}
+	want := []AD{{Type: Recorded, Length: 2048, Block: 1, HasPartition: true, Recorded: 2048, Info: 10000}}
+	if !reflect.DeepEqual(ads, want) {
+		t.Fatalf("ads = %+v, want %+v", ads, want)
+	}
+}
+
+func TestParseADs_NextExtentRecorded(t *testing.T) {
+	// A continuation extent holds recorded allocation descriptors.
+	ads, _, err := ParseADs(shortADBytes(NextExtent, 2048, 9), FormShort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ads[0].Recorded != 2048 || ads[0].Info != 2048 {
+		t.Fatalf("ads = %+v", ads)
+	}
 }
 
 func TestParseADs_BadForm(t *testing.T) {

@@ -91,7 +91,9 @@ const (
 // zone -2047 is read as UTC (UDF 2.50 2.1.4.1 NOTE). Other types, other time
 // zone values and fields out of the ranges of 1/7.3.2 to 1/7.3.10 give
 // (time.Time{}, false); this includes the all-zero timestamp, which means
-// "not specified" (1/7.3).
+// "not specified" (1/7.3). 1/7.3.4 only limits Day to 1 to 31, so an
+// impossible date such as 30 February is accepted and normalised by
+// time.Date (to 1 or 2 March); so is second 60 of type 2.
 func (t Timestamp) Time() (time.Time, bool) {
 	typ := t.TypeAndTimezone >> 12
 	// The time zone is a signed 12-bit number in two's complement form.
