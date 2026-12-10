@@ -3,6 +3,7 @@ package udftest
 import (
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"time"
 )
@@ -44,16 +45,27 @@ const (
 
 // Spec declares an image for Build.
 type Spec struct {
-	Revision          uint16    // UDF revision, BCD; default 0x0250
-	Metadata          bool      // add a metadata partition (requires Revision >= 0x0250)
-	DuplicateMetadata bool      // mirror with its own allocation (UDF 2.50 2.2.10 flag bit 0)
-	TagVersion        uint16    // default 2 below 0x0200, else 3
-	Bridge            bool      // CD001 descriptors before BEA01 (headers only)
-	NoReserveVDS      bool      // omit the reserve VDS (written at sector 48 by default)
-	ExtraMaps         []RawMap  // appended raw partition maps (virtual, sparable, unknown)
-	FileSets          []FileSet // default: one, FSN 0, with Root
-	Root              Dir       // root of the default file set when FileSets is empty
-	Sectors           uint64    // image size; 0 = minimal that fits
+	Revision          uint16 // UDF revision, BCD; default 0x0250
+	Metadata          bool   // add a metadata partition (requires Revision >= 0x0250)
+	DuplicateMetadata bool   // mirror with its own allocation (UDF 2.50 2.2.10 flag bit 0)
+	TagVersion        uint16 // default 2 below 0x0200, else 3
+	// Bridge records CD001 descriptor headers (ECMA-119 types 1 and 255)
+	// before BEA01. Only the 7 header bytes are written: the image is not a
+	// conformant ISO 9660 volume.
+	Bridge     bool
+	ReserveVDS ReservePlace // where the reserve VDS goes
+	Anchors    AnchorSet    // which anchors are written; 0 = Anchor256|AnchorN
+	// MetadataExtents splits the recorded part of the Metadata File (and of
+	// a duplicate mirror) into that many extents, each a multiple of 32
+	// blocks, with 32 unused blocks between them; 0 or 1 = one extent.
+	MetadataExtents int
+	// MetadataNotAllocated appends an extent of type 2 (not allocated) of
+	// that many blocks (rounded up to 32) to the Metadata and Mirror Files.
+	MetadataNotAllocated uint32
+	ExtraMaps            []RawMap  // appended raw partition maps (virtual, sparable, unknown)
+	FileSets             []FileSet // default: one, FSN 0, with Root
+	Root                 Dir       // root of the default file set when FileSets is empty
+	Sectors              uint64    // image size; 0 = minimal that fits
 }
 
 // RawMap is a partition map recorded as given: Partition Map Type, then the
@@ -78,7 +90,7 @@ type Node interface{ node() }
 // of the directory data and lets none cross a block boundary: the last FID
 // of each block gets an Implementation Use field (a regid and zeros, ECMA-167
 // 4/14.4.6, 4/14.4.7) that fills the block. With 0 FIDs are packed and
-// cross block boundaries.
+// cross block boundaries. Extended is rejected below revision 2.00.
 type Dir struct {
 	Name              string
 	NameID            uint8 // CS0 Compression ID 8 or 16; 0 picks one
@@ -86,11 +98,17 @@ type Dir struct {
 	Children          []Node
 	Embedded          bool
 	FIDsPerBlockLimit int
+	Extended          bool // Extended File Entry (UDF 2.00 and later)
+	// ExtentBlocks > 0 records the directory data in extents of that many
+	// blocks each (the last one shorter), with an unused block between
+	// consecutive extents so they are not contiguous.
+	ExtentBlocks int
 }
 
 // File is a file. Its content is Data, or, when Data is nil, Size bytes
-// from Pattern (zeros when Pattern is nil; Pattern data is computed on
-// demand and costs no memory). Bytes inside Sparse ranges are not recorded
+// from Fill (bulk: fills p with the bytes at offset off) or Pattern (one
+// byte per call), zeros when both are nil. Fill and Pattern data are
+// computed on demand and cost no memory. Bytes inside Sparse ranges are not recorded
 // and read as zero.
 //
 // NameBytes overrides the recorded File Identifier (Compression ID
@@ -107,7 +125,10 @@ type Dir struct {
 // descriptor of type 3 to the next AED when more remain. Strategy4096 > 0
 // records that many superseded direct entries (size 0) before the current
 // one in a strategy 4096 chain (UDF 2.50 6.6). Extended records Extended File
-// Entries. FileType defaults to 5; Permissions default to r--r--r--.
+// Entries (rejected below revision 2.00). FileType defaults to 5;
+// Permissions default to r--r--r--. Logical Blocks Recorded counts only
+// the blocks of recorded extents (type 0, ECMA-167 4/14.9.11); blocks of
+// allocated but unrecorded extents (type 1) are not counted.
 type File struct {
 	Name         string
 	NameID       uint8
@@ -117,6 +138,7 @@ type File struct {
 	Data         []byte
 	Size         int64
 	Pattern      func(off int64) byte
+	Fill         func(off int64, p []byte)
 	Form         int
 	ExtentBytes  int64
 	Sparse       []Range
@@ -162,36 +184,85 @@ func (f *File) size() int64 {
 
 // ByteAt returns the byte a reader must see at offset off of the file.
 func (f *File) ByteAt(off int64) byte {
-	for _, r := range f.Sparse {
-		if off >= r.Off && off < r.Off+r.Len {
-			return 0
-		}
-	}
-	return f.rawByte(off)
+	var b [1]byte
+	f.read(off, b[:])
+	return b[0]
 }
 
-func (f *File) rawByte(off int64) byte {
-	if f.Data != nil {
-		return f.Data[off]
+// read fills p with the bytes a reader must see from offset off (within
+// the file): the data with sparse ranges zeroed.
+func (f *File) read(off int64, p []byte) {
+	switch {
+	case f.Data != nil:
+		copy(p, f.Data[off:])
+	case f.Fill != nil:
+		f.Fill(off, p)
+	case f.Pattern != nil:
+		for i := range p {
+			p[i] = f.Pattern(off + int64(i))
+		}
+	default:
+		clear(p)
 	}
-	if f.Pattern == nil {
-		return 0
+	end := off + int64(len(p))
+	for _, r := range f.Sparse {
+		from, to := max(r.Off, off), min(r.Off+r.Len, end)
+		if from < to {
+			clear(p[from-off : to-off])
+		}
 	}
-	return f.Pattern(off)
 }
 
 // Content returns the bytes a reader must see: the data with sparse ranges
 // zeroed.
 func (f File) Content() []byte {
 	b := make([]byte, f.size())
-	for i := range b {
-		b[i] = f.rawByte(int64(i))
-	}
-	for _, r := range f.Sparse {
-		clear(b[max(0, min(r.Off, int64(len(b)))):max(0, min(r.Off+r.Len, int64(len(b))))])
-	}
+	f.read(0, b)
 	return b
 }
+
+// WriteContent writes the bytes a reader must see to w in chunks, without
+// holding the whole file in memory, and returns the file size.
+func (f File) WriteContent(w io.Writer) (int64, error) {
+	size := f.size()
+	buf := make([]byte, min(size, 1<<20))
+	for off := int64(0); off < size; {
+		p := buf[:min(int64(len(buf)), size-off)]
+		f.read(off, p)
+		if _, err := w.Write(p); err != nil {
+			return off, err
+		}
+		off += int64(len(p))
+	}
+	return size, nil
+}
+
+// ReservePlace says where Build records the reserve Volume Descriptor
+// Sequence (ECMA-167 3/8.4.2.2).
+type ReservePlace int
+
+// Reserve VDS placements.
+const (
+	ReserveAuto ReservePlace = iota // ReserveHigh on metadata volumes, ReserveLow otherwise
+	ReserveLow                      // sectors 48 to 63, as on DVDs
+	ReserveHigh                     // 16 sectors right after the partition, as on BDs
+	ReserveNone                     // none; the AVDP names the main VDS twice
+)
+
+// AnchorSet selects the Anchor Volume Descriptor Pointers (ECMA-167
+// 3/8.4.2.1; UDF 2.50 2.2.3).
+type AnchorSet uint8
+
+// Anchor positions.
+const (
+	Anchor256  AnchorSet = 1 << iota // sector 256
+	AnchorN256                       // sector N minus 256 (the image grows so it lies after the partition)
+	AnchorN                          // the last sector N
+)
+
+// Run is an extent of the Metadata or Mirror File: physical partition
+// blocks [Start, Start+Blocks).
+type Run struct{ Start, Blocks uint32 }
 
 // VDS gives the sectors of one Volume Descriptor Sequence.
 type VDS struct{ PVD, IUVD, PD, LVD, USD, TD uint64 }
@@ -206,6 +277,7 @@ type Layout struct {
 	MetadataBlocks                         uint32 // length of the Metadata File in blocks
 	MetadataExtentStart, MirrorExtentStart uint32
 	FSDBlock                               uint32
+	MetadataRuns, MirrorRuns               []Run // recorded extents, in order
 	// Entries by path: "." for the root of the first file set, "a/b" below
 	// it; the trees of FileSets[i] for i > 0 are prefixed "i:" (so "1:.").
 	Entries         map[string]EntryLoc
@@ -281,8 +353,9 @@ type pnode struct {
 	ext     bool // Extended File Entry
 	data    []byte
 	dataLen int64
-	dataAt  addr  // directory data
-	lius    []int // directory: L_IU of each FID (parent first)
+	dataAt  []addr // directory data extents
+	chunk   int64  // directory data bytes per extent
+	lius    []int  // directory: L_IU of each FID (parent first)
 	exts    []extent
 	aeds    []addr
 	perAED  int
@@ -302,16 +375,22 @@ type builder struct {
 	fsds     []addr
 	fsdTD    addr
 
-	partLen, metaLen, metaExt, mirrorExt, metaFE, mirrorFE, dataBase uint32
+	partLen, metaLen, metaRec, metaFE, mirrorFE, dataBase uint32
+	metaRuns, mirrorRuns                                  []Run
+	reserveAt, last                                       uint64
+	anchors                                               []uint64
 
 	im *Image
 }
 
-// Build lays out: VRS at 16, AVDP at 256 and N, main VDS at 32, reserve at
-// 48, LVID at 64, partition from 288 to N minus 1, metadata file entry (if
-// any) at the start of the partition with its extent from block 32, file
-// data after it, the mirror extent and mirror entry at its end. It returns
-// the image and a Layout for tests.
+// Build lays out: VRS at 16, AVDP at 256 and N, main VDS at 32, LVID at 64,
+// partition from 288, the reserve VDS at 48 or in the 16 sectors after the
+// partition (Spec.ReserveVDS), then N. The metadata file entry (if any) is
+// at the start of the partition with its extent from block 32, file data
+// after it, the mirror extent and mirror entry at its end. With the reserve
+// VDS after the partition the end anchor follows it directly, as on BDs;
+// 7-Zip relies on that to find the end anchor. It returns the image and a
+// Layout for tests.
 func Build(s Spec) (*Image, *Layout, error) {
 	if s.Revision == 0 {
 		s.Revision = 0x0250
@@ -357,7 +436,8 @@ func (b *builder) alloc(sp space, n uint32) addr {
 
 func blocks(n int64) uint32 { return uint32((n + SectorSize - 1) / SectorSize) }
 
-func roundUp(n, m uint32) uint32 { return (n + m - 1) / m * m }
+// roundUnit rounds n up to a multiple of the metadata allocation unit.
+func roundUnit(n uint32) uint32 { return (n + metadataUnit - 1) / metadataUnit * metadataUnit }
 
 func pad4(n int) int { return (n + 3) &^ 3 }
 
@@ -415,6 +495,10 @@ func (b *builder) uid() uint64 {
 
 func (b *builder) planDir(n *pnode, prefix string) error {
 	d := n.dir
+	if d.Extended && b.s.Revision < 0x0200 {
+		return fmt.Errorf("udftest: %s: Extended File Entry needs revision 2.00", n.path)
+	}
+	n.ext = d.Extended
 	n.icb = b.alloc(spMeta, 1)
 	n.icbLen = SectorSize
 	base := prefix
@@ -436,15 +520,21 @@ func (b *builder) planDir(n *pnode, prefix string) error {
 	n.lius, n.dataLen = fidLayout(sizes, d.FIDsPerBlockLimit)
 	if d.Embedded {
 		n.form = FormEmbedded
-		if entryHeader(false)+int(n.dataLen) > SectorSize {
+		if entryHeader(n.ext)+int(n.dataLen) > SectorSize {
 			return fmt.Errorf("udftest: %s: %d bytes of FIDs do not fit in the entry", n.path, n.dataLen)
 		}
 	} else {
 		n.form = FormShort
-		if n.dataLen > maxExtent {
-			return fmt.Errorf("udftest: %s: directory too large", n.path)
+		n.chunk = maxExtent
+		if d.ExtentBlocks > 0 {
+			n.chunk = min(int64(d.ExtentBlocks)*SectorSize, maxExtent)
 		}
-		n.dataAt = b.alloc(spMeta, blocks(n.dataLen))
+		for off := int64(0); off < n.dataLen; off += n.chunk {
+			if off > 0 {
+				b.alloc(spMeta, 1) // gap: extents are not contiguous
+			}
+			n.dataAt = append(n.dataAt, b.alloc(spMeta, blocks(min(n.chunk, n.dataLen-off))))
+		}
 	}
 	for _, k := range n.kids {
 		var err error
@@ -542,6 +632,9 @@ func (b *builder) newChild(parent *pnode, c Node, base string) (*pnode, error) {
 	}
 	k.parent = parent
 	k.path = base + name
+	if c, ok := c.(File); ok && c.NameBytes != nil {
+		k.path = base + string(c.NameBytes) // raw bytes, so overrides never collide
+	}
 	if !k.deleted {
 		k.uniqueID = b.uid()
 		if k.kind == kDir {
@@ -578,6 +671,9 @@ func (b *builder) planFile(n *pnode) error {
 	f := n.file
 	if n.deleted {
 		return nil
+	}
+	if f.Extended && b.s.Revision < 0x0200 {
+		return fmt.Errorf("udftest: %s: Extended File Entry needs revision 2.00", n.path)
 	}
 	n.ext = f.Extended
 	n.form = f.Form
@@ -686,36 +782,80 @@ func fileExtents(f *File, size int64) ([]extent, error) {
 
 // place fixes the partition layout once all blocks are counted.
 func (b *builder) place() error {
-	if !b.meta {
-		b.partLen = max(b.dataNext, 1)
-		if b.s.Sectors > 0 {
-			if b.s.Sectors < partitionStart+uint64(b.partLen)+1 {
-				return fmt.Errorf("udftest: %d sectors do not hold the image", b.s.Sectors)
-			}
-			b.partLen = uint32(b.s.Sectors - partitionStart - 1)
-		}
-		return nil
+	high := b.s.ReserveVDS == ReserveHigh || b.s.ReserveVDS == ReserveAuto && b.meta
+	anchors := b.s.Anchors
+	if anchors == 0 {
+		anchors = Anchor256 | AnchorN
 	}
-	b.metaFE = 0
-	b.metaExt = metadataUnit
-	b.metaLen = roundUp(max(b.metaNext, 1), metadataUnit)
-	b.dataBase = b.metaExt + b.metaLen
-	dataEnd := b.dataBase + b.dataNext
-	minLen := dataEnd + 1
-	if b.dup {
-		minLen = roundUp(dataEnd, metadataUnit) + b.metaLen + 1
+	var minLen, span uint32
+	if !b.meta {
+		minLen = max(b.dataNext, 1)
+	} else {
+		// Metadata File extents from block 32, 32 blocks apart.
+		b.metaRec = roundUnit(max(b.metaNext, 1))
+		k := uint32(max(b.s.MetadataExtents, 1))
+		per := roundUnit((b.metaRec + k - 1) / k)
+		pos := uint32(metadataUnit)
+		for left := b.metaRec; left > 0; {
+			n := min(per, left)
+			b.metaRuns = append(b.metaRuns, Run{pos, n})
+			pos += n + metadataUnit
+			left -= n
+		}
+		b.dataBase = pos - metadataUnit
+		span = b.dataBase - metadataUnit
+		b.metaLen = b.metaRec + roundUnit(b.s.MetadataNotAllocated)
+		dataEnd := b.dataBase + b.dataNext
+		minLen = dataEnd + 1
+		if b.dup {
+			minLen = roundUnit(dataEnd) + span + 1
+		}
+	}
+	// After the partition: the reserve VDS (ReserveHigh), then the anchor
+	// at N minus 256 (if any), then N.
+	tail := uint64(0)
+	if high {
+		tail = vdsSectors
+	}
+	if anchors&AnchorN256 != 0 {
+		tail += 256
 	}
 	b.partLen = minLen
+	b.last = partitionStart + uint64(minLen) + tail
 	if b.s.Sectors > 0 {
-		if b.s.Sectors < partitionStart+uint64(minLen)+1 {
+		if b.s.Sectors < b.last+1 {
 			return fmt.Errorf("udftest: %d sectors do not hold the image", b.s.Sectors)
 		}
-		b.partLen = uint32(b.s.Sectors - partitionStart - 1)
+		b.last = b.s.Sectors - 1
+		b.partLen = uint32(b.last - tail - partitionStart)
 	}
-	b.mirrorFE = b.partLen - 1
-	b.mirrorExt = b.metaExt
-	if b.dup {
-		b.mirrorExt = (b.mirrorFE - b.metaLen) / metadataUnit * metadataUnit
+	partEnd := partitionStart + uint64(b.partLen)
+	switch {
+	case b.s.ReserveVDS == ReserveNone:
+	case high:
+		b.reserveAt = partEnd
+	default:
+		b.reserveAt = reserveVDSStart
+	}
+	if anchors&Anchor256 != 0 {
+		b.anchors = append(b.anchors, anchorSector)
+	}
+	if anchors&AnchorN256 != 0 {
+		b.anchors = append(b.anchors, b.last-256)
+	}
+	if anchors&AnchorN != 0 {
+		b.anchors = append(b.anchors, b.last)
+	}
+	if b.meta {
+		b.mirrorFE = b.partLen - 1
+		b.mirrorRuns = b.metaRuns
+		if b.dup {
+			shift := (b.mirrorFE-span)/metadataUnit*metadataUnit - metadataUnit
+			b.mirrorRuns = nil
+			for _, r := range b.metaRuns {
+				b.mirrorRuns = append(b.mirrorRuns, Run{r.Start + shift, r.Blocks})
+			}
+		}
 	}
 	return nil
 }
@@ -736,9 +876,21 @@ func (b *builder) block(a addr) uint32 {
 	return b.dataBase + a.n
 }
 
+// runBlock maps metadata block m through the runs of a metadata file to a
+// physical partition block (UDF 2.50 2.2.13).
+func runBlock(runs []Run, m uint32) uint32 {
+	for _, r := range runs {
+		if m < r.Blocks {
+			return r.Start + m
+		}
+		m -= r.Blocks
+	}
+	panic("udftest: metadata block beyond the Metadata File")
+}
+
 func (b *builder) sector(a addr) uint64 {
 	if a.sp == spMeta {
-		return partitionStart + uint64(b.metaExt) + uint64(a.n)
+		return partitionStart + uint64(runBlock(b.metaRuns, a.n))
 	}
 	return partitionStart + uint64(b.dataBase) + uint64(a.n)
 }
@@ -748,45 +900,43 @@ func (b *builder) sector(a addr) uint64 {
 func (b *builder) put(a addr, blk []byte) {
 	b.im.SetSector(b.sector(a), blk)
 	if a.sp == spMeta && b.dup {
-		b.im.SetSector(partitionStart+uint64(b.mirrorExt)+uint64(a.n), blk)
+		b.im.SetSector(partitionStart+uint64(runBlock(b.mirrorRuns, a.n)), blk)
 	}
 }
 
 func (b *builder) encode(sets []FileSet) *Layout {
-	last := uint64(partitionStart) + uint64(b.partLen)
-	b.im = NewImage(last + 1)
+	b.im = NewImage(b.last + 1)
 	lay := &Layout{
 		PartitionStart: partitionStart, PartitionLength: b.partLen,
 		MetadataFile: b.metaFE, MirrorFile: b.mirrorFE, MetadataBlocks: b.metaLen,
-		MetadataExtentStart: b.metaExt, MirrorExtentStart: b.mirrorExt,
+		MetadataRuns: b.metaRuns, MirrorRuns: b.mirrorRuns,
 		FSDBlock: b.block(b.fsds[0]), DataBlockStart: b.dataBase,
 		Entries: map[string]EntryLoc{}, LVID: lvidStart,
-		Anchors: []uint64{anchorSector, last}, Files: b.files, Dirs: b.dirs,
+		Anchors: b.anchors, Files: b.files, Dirs: b.dirs,
 	}
-	if !b.meta {
-		lay.MirrorFile = 0
+	if b.meta {
+		lay.MetadataExtentStart = b.metaRuns[0].Start
+		lay.MirrorExtentStart = b.mirrorRuns[0].Start
 	}
-	start := uint64(partitionStart)
-	metaExt := uint64(b.metaExt)
 	lay.PartitionSector = func(ref uint16, block uint32) uint64 {
 		if ref == 1 && b.meta {
-			return start + metaExt + uint64(block)
+			return partitionStart + uint64(runBlock(b.metaRuns, block))
 		}
-		return start + uint64(block)
+		return partitionStart + uint64(block)
 	}
 
 	b.encodeVRS()
 	lay.MainVDS = b.encodeVDS(mainVDSStart)
-	if !b.s.NoReserveVDS {
-		lay.ReserveVDS = b.encodeVDS(reserveVDSStart)
+	if b.reserveAt != 0 {
+		lay.ReserveVDS = b.encodeVDS(b.reserveAt)
 	}
 	b.encodeLVID()
 	for _, n := range lay.Anchors {
 		b.encodeAVDP(n)
 	}
 	if b.meta {
-		b.encodeMetadataFile(b.metaFE, 250, b.metaExt)
-		b.encodeMetadataFile(b.mirrorFE, 251, b.mirrorExt)
+		b.encodeMetadataFile(b.metaFE, 250, b.metaRuns)
+		b.encodeMetadataFile(b.mirrorFE, 251, b.mirrorRuns)
 	}
 	for i := range sets {
 		b.encodeFSD(b.fsds[i], &sets[i], b.roots[i])
@@ -950,14 +1100,27 @@ func (b *builder) encodeLVID() {
 	np := b.numMaps()
 	le.PutUint32(lvid[72:], uint32(np))
 	le.PutUint32(lvid[76:], 46)
-	sizes := lvid[80+4*np:]
+	// Free Space Table and Size Table (UDF 2.50 2.2.6.2, 2.2.6.3): true
+	// counts for the physical and metadata partitions, #FFFFFFFF (not
+	// known, as for virtual partitions) for raw extra maps.
+	free, sizes := lvid[80:], lvid[80+4*np:]
+	used := b.dataNext
+	if b.meta {
+		used = 1 + b.metaRec + b.dataNext + 1
+		if b.dup {
+			used += b.metaRec
+		}
+	}
+	le.PutUint32(free[0:], b.partLen-used)
 	le.PutUint32(sizes[0:], b.partLen)
 	i := 1
 	if b.meta {
+		le.PutUint32(free[4:], b.metaLen-b.metaNext)
 		le.PutUint32(sizes[4:], b.metaLen)
 		i++
 	}
 	for ; i < np; i++ {
+		le.PutUint32(free[4*i:], 0xFFFFFFFF)
 		le.PutUint32(sizes[4*i:], 0xFFFFFFFF)
 	}
 	iu := lvid[80+8*np:] // UDF 2.50 2.2.6.4
@@ -977,10 +1140,10 @@ func (b *builder) encodeLVID() {
 func (b *builder) encodeAVDP(n uint64) {
 	a := make([]byte, SectorSize) // ECMA-167 3/10.2; UDF 2.50 2.2.3
 	copy(a[16:], extentAD(vdsSectors*SectorSize, mainVDSStart))
-	if b.s.NoReserveVDS {
+	if b.reserveAt == 0 {
 		copy(a[24:], extentAD(vdsSectors*SectorSize, mainVDSStart))
 	} else {
-		copy(a[24:], extentAD(vdsSectors*SectorSize, reserveVDSStart))
+		copy(a[24:], extentAD(vdsSectors*SectorSize, uint32(b.reserveAt)))
 	}
 	Tag(TagAVDP, b.ver, uint32(n), a, 512-tagSize)
 	b.im.SetSector(n, a)
@@ -1075,11 +1238,18 @@ func (b *builder) tagEntry(e []byte, ext bool, loc uint32) []byte {
 	return blk
 }
 
-func (b *builder) encodeMetadataFile(at uint32, fileType uint8, extStart uint32) {
+func (b *builder) encodeMetadataFile(at uint32, fileType uint8, runs []Run) {
+	var ad []byte
+	for _, r := range runs {
+		ad = append(ad, ShortAD(r.Blocks*SectorSize, 0, r.Start)...)
+	}
+	if na := b.metaLen - b.metaRec; na > 0 {
+		ad = append(ad, ShortAD(na*SectorSize, 2, 0)...)
+	}
 	e := b.entry(entryParams{
 		ext: true, fileType: fileType, strategy: 4, parent: make([]byte, 6), flags: FormShort,
-		size: uint64(b.metaLen) * SectorSize, recordedBlocks: uint64(b.metaLen),
-		mtime: DefaultTime, ad: ShortAD(b.metaLen*SectorSize, 0, extStart),
+		size: uint64(b.metaLen) * SectorSize, recordedBlocks: uint64(b.metaRec),
+		mtime: DefaultTime, ad: ad,
 	})
 	b.im.SetSector(partitionStart+uint64(at), b.tagEntry(e, true, at))
 }
@@ -1154,19 +1324,16 @@ func (b *builder) fid(loc uint32, chars uint8, icb, name []byte, liu int) []byte
 }
 
 func (b *builder) encodeDir(n *pnode, lay *Layout) {
-	// Directory data: the parent FID (4/14.4.3 Parent bit), then the children.
+	// Directory data: the parent FID (4/14.4.3 Parent bit), then the
+	// children. A FID's tag location is the block holding its first byte
+	// (the ICB's block when embedded).
 	data := make([]byte, 0, n.dataLen)
-	var base uint32
-	if n.form == FormEmbedded {
-		base = b.block(n.icb)
-	} else {
-		base = b.block(n.dataAt)
-	}
 	fidLoc := func() uint32 {
 		if n.form == FormEmbedded {
-			return base
+			return b.block(n.icb)
 		}
-		return base + uint32(len(data)/SectorSize)
+		o := int64(len(data))
+		return b.block(n.dataAt[o/n.chunk]) + uint32(o%n.chunk/SectorSize)
 	}
 	data = append(data, b.fid(fidLoc(), 0x0A, b.icbAD(n.parent), nil, n.lius[0])...)
 	links := uint16(1)
@@ -1182,20 +1349,22 @@ func (b *builder) encodeDir(n *pnode, lay *Layout) {
 	if n.form == FormEmbedded {
 		ad = data
 	} else {
-		ad = ShortAD(uint32(len(data)), 0, b.block(n.dataAt))
-		recorded = uint64(blocks(int64(len(data))))
-		for i := range blocks(int64(len(data))) {
-			end := min(int(i+1)*SectorSize, len(data))
-			b.put(addr{n.dataAt.sp, n.dataAt.n + i}, data[int(i)*SectorSize:end])
+		for i, at := range n.dataAt {
+			part := data[int64(i)*n.chunk : min(int64(i+1)*n.chunk, int64(len(data)))]
+			ad = append(ad, ShortAD(uint32(len(part)), 0, b.block(at))...)
+			recorded += uint64(blocks(int64(len(part))))
+			for j := range blocks(int64(len(part))) {
+				b.put(addr{at.sp, at.n + j}, part[int(j)*SectorSize:min(int(j+1)*SectorSize, len(part))])
+			}
+			loc.DataSectors = append(loc.DataSectors, b.sector(at))
 		}
-		loc.DataSectors = []uint64{b.sector(n.dataAt)}
 	}
 	e := b.entry(entryParams{
-		fileType: 4, strategy: 4, parent: make([]byte, 6), flags: uint16(n.form),
+		ext: n.ext, fileType: 4, strategy: 4, parent: make([]byte, 6), flags: uint16(n.form),
 		perms: 0x14A5, links: links, size: uint64(len(data)), recordedBlocks: recorded,
 		mtime: DefaultTime, uniqueID: n.uniqueID, ad: ad,
 	})
-	b.put(n.icb, b.tagEntry(e, false, b.block(n.icb)))
+	b.put(n.icb, b.tagEntry(e, n.ext, b.block(n.icb)))
 	lay.Entries[n.path] = loc
 }
 
@@ -1244,7 +1413,9 @@ func (b *builder) encodeFile(n *pnode, lay *Layout) {
 			ads = append(ads, b.ad(n.form, uint32(x.length), 2, addr{}, false))
 			continue
 		}
-		recorded += uint64(blocks(x.length))
+		if x.typ == 0 {
+			recorded += uint64(blocks(x.length))
+		}
 		s := b.sector(x.at)
 		loc.DataSectors = append(loc.DataSectors, s)
 		ads = append(ads, b.ad(n.form, uint32(x.length), x.typ, x.at, true))
@@ -1323,12 +1494,18 @@ func (b *builder) encodeFile(n *pnode, lay *Layout) {
 		b.put(at, b.tagEntry(b.entry(q), n.ext, b.block(at)))
 		next := addr{at.sp, at.n + 1}
 		ie := make([]byte, SectorSize)
+		// Parent ICB Location (4/14.6.7): the ICB whose Indirect Entry
+		// names this ICB, that is the previous one; none for the first.
+		parent := make([]byte, 6)
+		if i > 0 {
+			parent = lbAddr(b.block(n.chain[i-1]), b.ref(at))
+		}
 		if i < len(n.chain)-1 {
-			icbTag(ie[16:36], 0, 4096, 3, lbAddr(b.block(at), b.ref(at)), 0) // 4/14.7
+			icbTag(ie[16:36], 0, 4096, 3, parent, 0) // 4/14.7
 			copy(ie[36:], LongAD(2*SectorSize, 0, b.block(n.chain[i+1]), b.ref(at)))
 			Tag(TagIE, b.ver, b.block(next), ie, 52-tagSize)
 		} else {
-			icbTag(ie[16:36], 0, 4096, 11, lbAddr(b.block(at), b.ref(at)), 0) // 4/14.8
+			icbTag(ie[16:36], 0, 4096, 11, parent, 0) // 4/14.8
 			Tag(TagTE, b.ver, b.block(next), ie, 36-tagSize)
 		}
 		b.put(next, ie)
@@ -1348,17 +1525,12 @@ func (b *builder) writeData(f *File, s uint64, off, length int64) {
 		}
 		return
 	}
-	if f.Pattern == nil {
+	if f.Pattern == nil && f.Fill == nil {
 		return
 	}
-	pat, end := f.Pattern, off+length
+	end := off + length
 	b.im.addLazy(s, count, func(sector uint64, buf []byte) {
 		from := off + int64(sector-s)*SectorSize
-		for i := range buf {
-			if from+int64(i) >= end {
-				return
-			}
-			buf[i] = pat(from + int64(i))
-		}
+		f.read(from, buf[:min(SectorSize, end-from)])
 	})
 }

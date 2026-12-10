@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -257,6 +258,16 @@ func TestBuild_Minimal250Metadata(t *testing.T) {
 	if lay.MetadataFile != 0 || lay.MirrorFile != lay.PartitionLength-1 {
 		t.Errorf("metadata file at %d, mirror at %d of %d", lay.MetadataFile, lay.MirrorFile, lay.PartitionLength)
 	}
+	// Reserve VDS after the partition, then the anchor at N (as on BDs).
+	end := uint64(lay.PartitionStart) + uint64(lay.PartitionLength)
+	last := uint64(im.Size()/2048) - 1
+	if lay.ReserveVDS.PVD != end || last != end+16 {
+		t.Errorf("reserve VDS at %d, N %d, partition end %d", lay.ReserveVDS.PVD, last, end)
+	}
+	checkTag(t, "reserve PVD", im.Sector(end), 1, 3, uint32(end))
+	if avdp := im.Sector(last); u32(avdp, 24) != 16*2048 || uint64(u32(avdp, 28)) != end {
+		t.Errorf("AVDP reserve extent %d@%d, want 32768@%d", u32(avdp, 24), u32(avdp, 28), end)
+	}
 
 	// FSD at metadata block 0 carries tag location 0 in both copies.
 	main := im.Sector(start + uint64(lay.MetadataExtentStart))
@@ -407,7 +418,19 @@ func TestBuild_Strategy4096(t *testing.T) {
 		if u64(de, 56) != size {
 			t.Errorf("entry %d: size %d, want %d", i, u64(de, 56), size)
 		}
+		// Parent ICB Location (4/14.6.7): the ICB whose Indirect Entry
+		// names this ICB, that is the previous one; none for the first.
+		wantParent := uint32(0)
+		if i > 0 {
+			wantParent = uint32(e.Chain[i-1] - uint64(lay.PartitionStart))
+		}
+		if u32(de, 16+12) != wantParent {
+			t.Errorf("entry %d: parent ICB %d, want %d", i, u32(de, 28), wantParent)
+		}
 		next := im.Sector(s + 1)
+		if u32(next, 16+12) != wantParent || u16(next, 16+16) != 0 {
+			t.Errorf("IE/TE %d: parent ICB %d ref %d, want %d", i, u32(next, 28), u16(next, 32), wantParent)
+		}
 		if i < 2 {
 			checkTag(t, "indirect entry", next, 259, 2, blk+1)
 			if next[16+11] != 3 || uint64(u32(next, 36+4)) != e.Chain[i+1]-uint64(lay.PartitionStart) {
@@ -453,6 +476,12 @@ func TestBuild_Sparse(t *testing.T) {
 	if s := lay.Entries["s2"].DataSectors; len(s) != 3 || s[0] != 0 || s[2] != 0 {
 		t.Errorf("s2 data sectors %v", s)
 	}
+	// Logical Blocks Recorded (ECMA-167 4/14.9.11): only recorded extents.
+	for name, want := range map[string]uint64{"s1": 3, "s2": 2} {
+		if got := u64(im.Sector(lay.Entries[name].Sector), 64); got != want {
+			t.Errorf("%s: Logical Blocks Recorded %d, want %d", name, got, want)
+		}
+	}
 }
 
 func TestBuild_FIDsPerBlockLimit(t *testing.T) {
@@ -495,6 +524,8 @@ func TestBuild_Errors(t *testing.T) {
 		"too many descriptors":   {Root: Dir{Children: []Node{File{Name: "x", Size: 300 * 2048, ExtentBytes: 2048, Pattern: func(int64) byte { return 1 }}}}},
 		"unaligned sparse range": {Root: Dir{Children: []Node{File{Name: "x", Data: make([]byte, 8192), Sparse: []Range{{100, 2048}}}}}},
 		"image too small":        {Sectors: 280},
+		"EFE on 1.02":            {Revision: 0x0102, Root: Dir{Children: []Node{File{Name: "x", Extended: true}}}},
+		"EFE directory on 1.02":  {Revision: 0x0102, Root: Dir{Extended: true}},
 	} {
 		if _, _, err := Build(s); err == nil {
 			t.Errorf("%s: Build succeeded", name)
@@ -713,4 +744,280 @@ func TestADs(t *testing.T) {
 	if len(got) != 20 || u32(got, 0) != 4096 || u32(got, 4) != 2048 || u32(got, 8) != 4096 || u32(got, 12) != 9 || u16(got, 16) != 2 {
 		t.Errorf("ExtAD = % x", got)
 	}
+}
+
+func TestBuild_EntryAndFIDFields(t *testing.T) {
+	im, lay := mustBuild(t, Spec{Metadata: true, Root: Dir{Children: []Node{
+		Dir{Name: "d1", Extended: true},
+		Dir{Name: "d2", Children: []Node{Dir{Name: "d3"}}},
+		File{Name: "efe", Data: bytes.Repeat([]byte{1}, 3000), Extended: true},
+		File{Name: "fe", Data: []byte("x")},
+	}}})
+	// Directory link count: 1 plus one per child directory (ECMA-167 4/14.9.6).
+	for p, want := range map[string]uint16{".": 3, "d1": 1, "d2": 2} {
+		if got := u16(im.Sector(lay.Entries[p].Sector), 48); got != want {
+			t.Errorf("%s: link count %d, want %d", p, got, want)
+		}
+	}
+	if b := im.Sector(lay.Entries["d1"].Sector); u16(b, 0) != 266 {
+		t.Errorf("Extended directory recorded with tag %d", u16(b, 0))
+	}
+	// Record Format, Record Display Attributes, Record Length all 0
+	// (UDF 2.50 2.3.6.1 to 2.3.6.3).
+	for _, p := range []string{".", "d1", "efe", "fe"} {
+		if b := im.Sector(lay.Entries[p].Sector); !bytes.Equal(b[50:56], make([]byte, 6)) {
+			t.Errorf("%s: record fields % x", p, b[50:56])
+		}
+	}
+	// EFE: Object Size equals Information Length (4/14.17.11), Logical
+	// Blocks Recorded at BP 72; FE: Logical Blocks Recorded at BP 64.
+	efe := im.Sector(lay.Entries["efe"].Sector)
+	if u64(efe, 56) != 3000 || u64(efe, 64) != 3000 || u64(efe, 72) != 2 {
+		t.Errorf("efe: size %d object size %d blocks %d", u64(efe, 56), u64(efe, 64), u64(efe, 72))
+	}
+	if fe := im.Sector(lay.Entries["fe"].Sector); u64(fe, 64) != 1 {
+		t.Errorf("fe: blocks recorded %d", u64(fe, 64))
+	}
+
+	// FIDs of the root: parent first, then the children in order.
+	root := lay.Entries["."]
+	rfe := im.Sector(root.Sector)
+	data := make([]byte, u64(rfe, 56))
+	if _, err := im.ReadAt(data, int64(root.DataSectors[0])*2048); err != nil {
+		t.Fatal(err)
+	}
+	uniqueID := func(p string) uint64 {
+		b := im.Sector(lay.Entries[p].Sector)
+		if u16(b, 0) == 266 {
+			return u64(b, 200)
+		}
+		return u64(b, 160)
+	}
+	dataBlock := uint32(root.DataSectors[0] - uint64(lay.PartitionStart) - uint64(lay.MetadataExtentStart))
+	off := 0
+	for i, c := range []struct {
+		path  string
+		chars uint8
+		name  string
+	}{{".", 0x0A, ""}, {"d1", 0x02, "d1"}, {"d2", 0x02, "d2"}, {"efe", 0, "efe"}, {"fe", 0, "fe"}} {
+		f := data[off:]
+		n := checkTag(t, "FID "+c.path, f, 257, 3, dataBlock)
+		if u16(f, 16) != 1 || f[18] != c.chars || u16(f, 36) != 0 {
+			t.Errorf("FID %d: version %d characteristics %#x L_IU %d", i, u16(f, 16), f[18], u16(f, 36))
+		}
+		if c.name != "" {
+			if got := string(f[38+1 : 38+int(f[19])]); got != c.name || f[38] != 8 {
+				t.Errorf("FID %d: name %q id %d", i, got, f[38])
+			}
+		} else if f[19] != 0 {
+			t.Errorf("parent FID: L_FI %d", f[19])
+		}
+		icb := f[20:36] // long_ad; Implementation Use: flags, UDF Unique ID (UDF 2.50 2.3.4.3)
+		e := lay.Entries[c.path]
+		if u32(icb, 4) != e.Block || u16(icb, 8) != 1 || u32(icb, 0) != 2048 {
+			t.Errorf("FID %d: ICB %d@%d ref %d", i, u32(icb, 0), u32(icb, 4), u16(icb, 8))
+		}
+		if u16(icb, 10) != 0 || uint64(u32(icb, 12)) != uniqueID(c.path) {
+			t.Errorf("FID %d: impl use % x, unique id %d", i, icb[10:16], uniqueID(c.path))
+		}
+		off += 16 + n
+	}
+	if uniqueID(".") != 0 || uniqueID("d1") != 16 {
+		t.Errorf("unique ids: root %d first child %d (UDF 2.50 3.2.1.1)", uniqueID("."), uniqueID("d1"))
+	}
+}
+
+func TestBuild_LVID(t *testing.T) {
+	virtual := make([]byte, 62)
+	copy(virtual[2:], EntityID("*UDF Virtual Partition", UDFSuffix(0x0250)))
+	im, lay := mustBuild(t, Spec{
+		Metadata: true, DuplicateMetadata: true, ExtraMaps: []RawMap{{Type: 2, Body: virtual}},
+		Root: Dir{Children: []Node{
+			Dir{Name: "a", Children: []Node{File{Name: "f1"}, Symlink{Name: "l", Components: []PathComponent{{Type: 4}}}}},
+			Dir{Name: "b"},
+			File{Name: "f2", Data: make([]byte, 5000)},
+			File{Name: "gone", Deleted: true},
+		}},
+	})
+	b := im.Sector(lay.LVID)
+	checkTag(t, "LVID", b, 9, 3, uint32(lay.LVID))
+	if u32(b, 28) != 1 || u64(b, 40) != 16+5 {
+		t.Errorf("integrity type %d, next unique id %d, want 1 and 21", u32(b, 28), u64(b, 40))
+	}
+	if u32(b, 72) != 3 || u32(b, 76) != 46 {
+		t.Fatalf("N_P %d L_IU %d", u32(b, 72), u32(b, 76))
+	}
+	// Free Space Table then Size Table (ECMA-167 3/10.10; UDF 2.50 2.2.6.2,
+	// 2.2.6.3); #FFFFFFFF for the virtual partition.
+	used := 1 + 2*lay.MetadataBlocks + 1 + 3 // FEs, both copies, f2 data
+	wantFree := []uint32{lay.PartitionLength - used, lay.MetadataBlocks - 11, 0xFFFFFFFF}
+	wantSize := []uint32{lay.PartitionLength, lay.MetadataBlocks, 0xFFFFFFFF}
+	for i := range 3 {
+		if u32(b, 80+4*i) != wantFree[i] || u32(b, 92+4*i) != wantSize[i] {
+			t.Errorf("partition %d: free %d size %d, want %d %d", i, u32(b, 80+4*i), u32(b, 92+4*i), wantFree[i], wantSize[i])
+		}
+	}
+	iu := b[104:] // UDF 2.50 2.2.6.4
+	if string(iu[1:9]) != ImplementationID || u32(iu, 32) != 3 || u32(iu, 36) != 3 {
+		t.Errorf("impl %q files %d dirs %d, want 3 3", iu[1:9], u32(iu, 32), u32(iu, 36))
+	}
+	if u16(iu, 40) != 0x0250 || u16(iu, 42) != 0x0250 || u16(iu, 44) != 0x0250 {
+		t.Errorf("revisions % x", iu[40:46])
+	}
+	if lay.Files != 3 || lay.Dirs != 3 {
+		t.Errorf("Layout counts %d %d", lay.Files, lay.Dirs)
+	}
+}
+
+func TestBuild_LargeExtents(t *testing.T) {
+	// Extents of at most 2^30 minus one block (ECMA-167 4/14.14.1.1).
+	const size = 2<<30 + 12345
+	im, lay := mustBuild(t, Spec{Revision: 0x0102, Root: Dir{Children: []Node{File{Name: "big", Size: size}}}})
+	e := lay.Entries["big"]
+	fe := im.Sector(e.Sector)
+	ad := fe[176+u32(fe, 168):]
+	want := []uint32{0x3FFFF800, 0x3FFFF800, size - 2*0x3FFFF800}
+	if u32(fe, 172) != 24 || len(e.DataSectors) != 3 {
+		t.Fatalf("L_AD %d, %d data sectors", u32(fe, 172), len(e.DataSectors))
+	}
+	for i, w := range want {
+		if u32(ad, 8*i) != w {
+			t.Errorf("ad %d: length %#x, want %#x", i, u32(ad, 8*i), w)
+		}
+	}
+	if u64(fe, 56) != size || len(im.sectors) > 1000 {
+		t.Errorf("size %d, %d stored sectors (zero data must not be stored)", u64(fe, 56), len(im.sectors))
+	}
+}
+
+func TestBuild_Knobs(t *testing.T) {
+	t.Run("anchor N-256 only", func(t *testing.T) {
+		im, lay := mustBuild(t, Spec{Revision: 0x0102, Anchors: AnchorN256})
+		last := uint64(im.Size()/2048) - 1
+		if len(lay.Anchors) != 1 || lay.Anchors[0] != last-256 {
+			t.Fatalf("anchors %v, N %d", lay.Anchors, last)
+		}
+		checkTag(t, "AVDP", im.Sector(last-256), 2, 2, uint32(last-256))
+		zero := make([]byte, 2048)
+		if !bytes.Equal(im.Sector(256), zero) || !bytes.Equal(im.Sector(last), zero) {
+			t.Error("sector 256 or N is not blank")
+		}
+		if end := uint64(lay.PartitionStart) + uint64(lay.PartitionLength); end > last-256 {
+			t.Errorf("partition ends at %d, after the anchor", end)
+		}
+	})
+	t.Run("reserve placement", func(t *testing.T) {
+		for place, want := range map[ReservePlace]uint64{ReserveLow: 48, ReserveNone: 0} {
+			_, lay := mustBuild(t, Spec{Metadata: true, ReserveVDS: place})
+			if lay.ReserveVDS.PVD != want {
+				t.Errorf("place %d: reserve at %d, want %d", place, lay.ReserveVDS.PVD, want)
+			}
+		}
+		_, lay := mustBuild(t, Spec{ReserveVDS: ReserveHigh})
+		if lay.ReserveVDS.PVD != uint64(lay.PartitionStart)+uint64(lay.PartitionLength) {
+			t.Errorf("high reserve at %d", lay.ReserveVDS.PVD)
+		}
+	})
+	t.Run("metadata not allocated and several extents", func(t *testing.T) {
+		var kids []Node
+		for i := range 40 {
+			kids = append(kids, File{Name: fmt.Sprint(i), Data: []byte{1}, Form: FormEmbedded})
+		}
+		im, lay := mustBuild(t, Spec{
+			Metadata: true, DuplicateMetadata: true, MetadataExtents: 2, MetadataNotAllocated: 32,
+			Root: Dir{Children: kids},
+		})
+		if len(lay.MetadataRuns) != 2 || len(lay.MirrorRuns) != 2 || lay.MetadataBlocks != 96 {
+			t.Fatalf("runs %v mirror %v blocks %d", lay.MetadataRuns, lay.MirrorRuns, lay.MetadataBlocks)
+		}
+		r0, r1 := lay.MetadataRuns[0], lay.MetadataRuns[1]
+		if r0.Start != 32 || r0.Blocks != 32 || r1.Blocks != 32 || r1.Start <= r0.Start+r0.Blocks || r1.Start%32 != 0 {
+			t.Errorf("runs %v not 32 aligned with a gap", lay.MetadataRuns)
+		}
+		for _, c := range []struct {
+			block uint32
+			runs  []Run
+		}{{lay.MetadataFile, lay.MetadataRuns}, {lay.MirrorFile, lay.MirrorRuns}} {
+			fe := im.Sector(uint64(lay.PartitionStart) + uint64(c.block))
+			ad := fe[216+u32(fe, 208):]
+			if u32(fe, 212) != 24 || u64(fe, 56) != 96*2048 || u64(fe, 72) != 64 {
+				t.Errorf("metadata entry %d: L_AD %d size %d blocks %d", c.block, u32(fe, 212), u64(fe, 56), u64(fe, 72))
+			}
+			for i, r := range c.runs {
+				if u32(ad, 8*i) != r.Blocks*2048 || u32(ad, 8*i+4) != r.Start {
+					t.Errorf("metadata ad %d: %#x@%d, want run %v", i, u32(ad, 8*i), u32(ad, 8*i+4), r)
+				}
+			}
+			if u32(ad, 16) != 2<<30|32*2048 || u32(ad, 20) != 0 {
+				t.Errorf("not allocated tail % x", ad[16:24])
+			}
+		}
+		// An entry in the second run is found through it, in both copies.
+		for p, e := range lay.Entries {
+			if e.Block < 32 {
+				continue
+			}
+			want := uint64(lay.PartitionStart) + uint64(r1.Start) + uint64(e.Block-32)
+			if e.Sector != want {
+				t.Errorf("%s: block %d at sector %d, want %d", p, e.Block, e.Sector, want)
+			}
+			mirror := uint64(lay.PartitionStart) + uint64(lay.MirrorRuns[1].Start) + uint64(e.Block-32)
+			checkTag(t, p, im.Sector(e.Sector), 261, 3, e.Block)
+			if !bytes.Equal(im.Sector(e.Sector), im.Sector(mirror)) {
+				t.Errorf("%s: mirror copy differs", p)
+			}
+		}
+	})
+	t.Run("directory in several extents", func(t *testing.T) {
+		var kids []Node
+		for i := range 120 {
+			kids = append(kids, File{Name: fmt.Sprintf("file-%03d", i), Data: []byte{1}})
+		}
+		im, lay := mustBuild(t, Spec{Revision: 0x0102, Root: Dir{Children: kids, ExtentBlocks: 1}})
+		root := lay.Entries["."]
+		fe := im.Sector(root.Sector)
+		n := int(u32(fe, 172)) / 8
+		if n < 3 || len(root.DataSectors) != n {
+			t.Fatalf("%d short_ads, data sectors %v", n, root.DataSectors)
+		}
+		ad := fe[176+u32(fe, 168):]
+		total := uint64(0)
+		for i := range n {
+			l := u32(ad, 8*i)
+			if i < n-1 && l != 2048 {
+				t.Errorf("ad %d length %d, want 2048", i, l)
+			}
+			if s := uint64(lay.PartitionStart) + uint64(u32(ad, 8*i+4)); s != root.DataSectors[i] {
+				t.Errorf("ad %d at sector %d, layout %d", i, s, root.DataSectors[i])
+			}
+			if i > 0 && root.DataSectors[i] == root.DataSectors[i-1]+1 {
+				t.Errorf("extents %d and %d are contiguous", i-1, i)
+			}
+			total += uint64(l)
+		}
+		if total != u64(fe, 56) {
+			t.Errorf("extents hold %d bytes, size %d", total, u64(fe, 56))
+		}
+		// The first FID starting in the second extent names that block.
+		var data []byte
+		for _, s := range root.DataSectors {
+			data = append(data, im.Sector(s)...)
+		}
+		off := 0
+		for off < 2048 {
+			off += 16 + int(u16(data[off:], 10))
+		}
+		checkTag(t, "FID in extent 2", data[off:], 257, 2, uint32(root.DataSectors[1]-uint64(lay.PartitionStart)))
+	})
+	t.Run("raw names are distinct keys", func(t *testing.T) {
+		_, lay := mustBuild(t, Spec{Root: Dir{Children: []Node{
+			File{NameBytes: []byte{8, 'a'}}, File{NameBytes: []byte{16, 0, 'a'}},
+		}}})
+		if _, ok := lay.Entries["\x08a"]; !ok {
+			t.Errorf("no entry for raw name 08 61: %v", lay.Entries)
+		}
+		if _, ok := lay.Entries["\x10\x00a"]; !ok {
+			t.Errorf("no entry for raw name 10 00 61")
+		}
+	})
 }

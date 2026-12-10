@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
-	"errors"
+	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -16,16 +18,29 @@ import (
 // TestBuild_AcceptedBy7z feeds built images to 7-Zip, a reader written
 // independently of this module, and compares its listing and extracted bytes
 // with the Spec. It guards the builder against misreading the standard the
-// same way as the decoders.
+// same way as the decoders. 7-Zip must exit 0 without any error or warning.
+//
+// Covered here: FE and EFE (files and directories), short_ad and long_ad,
+// multi-extent files including one above 2^30 bytes, embedded files and
+// directories, 8-bit, 16-bit and surrogate pair names, hidden and deleted
+// FIDs, FIDs padded to block boundaries (FIDsPerBlockLimit), bridge VRS,
+// metadata partition with duplicate mirror. Not covered by any external
+// oracle, because 7-Zip rejects them: AED chains, sparse extents (types 1
+// and 2), ext_ad and strategy 4096. Those rest on the hand decoding tests in
+// builder_test.go only.
 func TestBuild_AcceptedBy7z(t *testing.T) {
 	sevenZip, err := exec.LookPath("7z")
 	if err != nil {
 		t.Skip("7z not on PATH")
 	}
-	tree := func(fileForm int) Dir {
+	var many []Node
+	for i := range 12 {
+		many = append(many, File{Name: fmt.Sprintf("p%02d", i), Data: []byte{byte(i)}})
+	}
+	tree := func(fileForm int, efe bool) Dir {
 		return Dir{Children: []Node{
-			Dir{Name: "VIDEO_TS", Children: []Node{
-				File{Name: "VIDEO_TS.IFO", Data: []byte("DVDVIDEO-VMG"), Form: fileForm},
+			Dir{Name: "VIDEO_TS", Extended: efe, Children: []Node{
+				File{Name: "VIDEO_TS.IFO", Data: []byte("DVDVIDEO-VMG"), Form: fileForm, Extended: efe},
 				File{
 					Name: "VTS_01_1.VOB", Size: 9*2048 + 77, ExtentBytes: 2 * 2048, Form: fileForm,
 					Pattern: func(off int64) byte { return byte(off*31 + off>>11) },
@@ -35,16 +50,24 @@ func TestBuild_AcceptedBy7z(t *testing.T) {
 				}},
 			}},
 			Dir{Name: "AUDIO_TS"},
+			Dir{Name: "EMBEDDED", Embedded: true, Children: []Node{
+				File{Name: "inline.txt", Data: []byte("embedded data"), Form: FormEmbedded},
+				File{Name: "inline-efe.txt", Data: []byte("embedded in an EFE"), Form: FormEmbedded, Extended: efe},
+			}},
+			Dir{Name: "PADDED", FIDsPerBlockLimit: 5, Children: many},
 			File{Name: "Gänsehirtin.txt", Data: []byte("8-bit name"), Form: fileForm},
 			File{Name: "日本語.txt", NameID: 16, Data: []byte("16-bit name"), Form: fileForm},
 			File{Name: "smile \U0001F600.txt", Data: []byte("surrogate pair"), Form: fileForm},
 			File{Name: "long-ad.bin", Data: bytes.Repeat([]byte("L"), 5000), Form: FormLong},
+			File{Name: "hidden.txt", Hidden: true, Data: []byte("hidden"), Form: fileForm},
+			File{Name: "deleted.txt", Deleted: true},
 			File{Name: "empty", Form: fileForm},
+			File{Name: "over-1GiB.bin", Size: 1<<30 + 5*2048 + 3, Fill: stampFill, Form: fileForm, Extended: efe},
 		}}
 	}
 	for name, spec := range map[string]Spec{
-		"udf102":   {Revision: 0x0102, Bridge: true, Root: tree(FormShort)},
-		"udf250md": {Revision: 0x0250, Metadata: true, DuplicateMetadata: true, Root: tree(FormLong)},
+		"udf102":   {Revision: 0x0102, Bridge: true, Root: tree(FormShort, false)},
+		"udf250md": {Revision: 0x0250, Metadata: true, DuplicateMetadata: true, Root: tree(FormLong, true)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			im, _ := mustBuild(t, spec)
@@ -52,79 +75,68 @@ func TestBuild_AcceptedBy7z(t *testing.T) {
 			if err := im.WriteFile(path); err != nil {
 				t.Fatal(err)
 			}
-			want := expectedListing(spec.Root)
+			want := expectedListing(t, spec.Root)
 
-			out, errOut, err := run7z(sevenZip, "l", "-slt", "-tudf", path)
-			check7zErrors(t, "7z l", spec.Metadata, out, errOut, err)
+			out, err := exec.Command(sevenZip, "l", "-slt", "-tudf", path).CombinedOutput()
+			if err != nil {
+				t.Fatalf("7z l: %v\n%s", err, out)
+			}
+			if bytes.Contains(out, []byte("ERRORS:")) || bytes.Contains(out, []byte("WARNINGS:")) {
+				t.Fatalf("7z l reports errors or warnings:\n%s", out)
+			}
 			got := parse7zListing(t, out)
 			if !equalListings(got, want) {
 				t.Fatalf("7z listing\n%v\nwant\n%v", got, want)
 			}
 
-			stream, errOut, err := run7z(sevenZip, "x", "-so", "-tudf", path)
-			check7zErrors(t, "7z x", spec.Metadata, nil, errOut, err)
-			// 7z x -so concatenates the files in listing order.
-			off := int64(0)
+			// 7z x -so concatenates the files in listing order; hash it
+			// as a stream so the large file is never held in memory.
+			cmd := exec.Command(sevenZip, "x", "-so", "-tudf", path)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			r := bufio.NewReaderSize(stdout, 1<<20)
 			for _, e := range got {
 				if e.dir {
 					continue
 				}
-				if off+e.size > int64(len(stream)) {
-					t.Fatalf("stream too short for %s", e.path)
+				h := sha256.New()
+				if n, err := io.CopyN(h, r, e.size); err != nil {
+					t.Fatalf("%s: stream ended after %d of %d bytes: %v", e.path, n, e.size, err)
 				}
-				sum := sha256.Sum256(stream[off : off+e.size])
-				if h := hex.EncodeToString(sum[:]); h != want[e.path].sha {
-					t.Errorf("%s: sha256 %s, want %s", e.path, h, want[e.path].sha)
+				if s := hex.EncodeToString(h.Sum(nil)); s != want[e.path].sha {
+					t.Errorf("%s: sha256 %s, want %s", e.path, s, want[e.path].sha)
 				}
-				off += e.size
 			}
-			if off != int64(len(stream)) {
-				t.Errorf("stream has %d bytes, files %d", len(stream), off)
+			if n, _ := io.Copy(io.Discard, r); n != 0 {
+				t.Errorf("stream has %d bytes after the last file", n)
+			}
+			if err := cmd.Wait(); err != nil || stderr.Len() > 0 {
+				t.Fatalf("7z x: %v\n%s", err, stderr.Bytes())
 			}
 		})
 	}
 }
 
-func run7z(bin string, args ...string) (stdout, stderr []byte, err error) {
-	cmd := exec.Command(bin, args...)
-	var o, e bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &o, &e
-	err = cmd.Run()
-	return o.Bytes(), e.Bytes(), err
-}
-
-// check7zErrors fails unless 7-Zip succeeded, with one exception for images
-// with a metadata partition: 7-Zip scans for the end anchor only from the
-// end of the last extent it read and skips zero sectors on the way
-// (CInArchive::Open2, NoEndAnchor, reported as "Headers Error" with the
-// warning "There are data after the end of archive"). It does not read the
-// Mirror File, which lies after the file data, so it stops there. That is a
-// heuristic of 7-Zip about the archive tail, not a rule of UDF, and the
-// listing and data are still checked in full.
-func check7zErrors(t *testing.T, what string, metadata bool, stdout, stderr []byte, err error) {
-	t.Helper()
-	if err == nil {
-		return
-	}
-	var ee *exec.ExitError
-	if !metadata || !errors.As(err, &ee) || ee.ExitCode() != 2 {
-		t.Fatalf("%s: %v\n%s%s", what, err, stdout, stderr)
-	}
-	all := string(stdout) + string(stderr)
-	for _, line := range strings.Split(all, "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case line == "ERRORS:", line == "WARNINGS:", line == "Headers Error",
-			line == "There are data after the end of archive",
-			strings.HasPrefix(line, "Errors: 1"), strings.HasPrefix(line, "Warnings: 1"):
-		case strings.Contains(strings.ToLower(line), "error"),
-			strings.Contains(strings.ToLower(line), "unsupported"),
-			strings.Contains(strings.ToLower(line), "warning"):
-			t.Fatalf("%s: unexpected 7-Zip message %q\n%s", what, line, all)
+// stampFill writes 1 plus the file offset of every 2048-byte unit, big
+// endian, into the unit's first 8 bytes and zeros elsewhere: cheap for large
+// files, while every sector still proves its place in the file.
+func stampFill(off int64, p []byte) {
+	clear(p)
+	end := off + int64(len(p))
+	for u := off / 2048 * 2048; u < end; u += 2048 {
+		var st [8]byte
+		binary.BigEndian.PutUint64(st[:], uint64(u)+1)
+		from, to := max(u, off), min(u+8, end)
+		if from < to {
+			copy(p[from-off:to-off], st[from-u:to-u])
 		}
-	}
-	if !strings.Contains(all, "Headers Error") {
-		t.Fatalf("%s: exit status 2 without Headers Error\n%s", what, all)
 	}
 }
 
@@ -135,7 +147,8 @@ type listEntry struct {
 	sha  string
 }
 
-func expectedListing(root Dir) map[string]listEntry {
+func expectedListing(t *testing.T, root Dir) map[string]listEntry {
+	t.Helper()
 	m := map[string]listEntry{}
 	var walk func(prefix string, d Dir)
 	walk = func(prefix string, d Dir) {
@@ -146,10 +159,16 @@ func expectedListing(root Dir) map[string]listEntry {
 				m[p] = listEntry{path: p, dir: true}
 				walk(p+"/", n)
 			case File:
+				if n.Deleted {
+					continue
+				}
 				p := prefix + n.Name
-				c := n.Content()
-				sum := sha256.Sum256(c)
-				m[p] = listEntry{path: p, size: int64(len(c)), sha: hex.EncodeToString(sum[:])}
+				h := sha256.New()
+				size, err := n.WriteContent(h)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m[p] = listEntry{path: p, size: size, sha: hex.EncodeToString(h.Sum(nil))}
 			}
 		}
 	}
