@@ -7,12 +7,6 @@ import (
 	"github.com/gizzlepox/udf/internal/skel"
 )
 
-// Stamp rule of the generated skeletons (design 11.1).
-const (
-	Stride = 256
-	Edge   = 32
-)
-
 // Options tune Build. Zero values pick the defaults.
 type Options struct {
 	MaxFollow int // sectors stored after a FID chain start; default 64
@@ -42,7 +36,7 @@ func Build(r io.ReaderAt, size int64, opt Options) (*skel.Image, Stats, error) {
 	if size < 0 {
 		return nil, Stats{}, errors.New("skelgen: negative size")
 	}
-	im := &skel.Image{Size: size, Stored: map[uint64][]byte{}, Stride: Stride, Edge: Edge}
+	im := &skel.Image{Size: size, Stored: map[uint64][]byte{}}
 	st := Stats{Descriptors: map[uint16]int{}}
 	c := &classifier{maxFollow: opt.MaxFollow, tags: st.Descriptors}
 	sectors := uint64(size+skel.SectorSize-1) / skel.SectorSize

@@ -24,16 +24,21 @@ const magic = "UDFSKEL1"
 // Run is a run of Count consecutive sectors from sector Start.
 type Run struct{ Start, Count uint64 }
 
+// Stamp rule recorded in the header: every sector of a stamp run is stamped
+// (stride 1, no edges). Other values are rejected; the fields stay in the
+// format so that a sampled rule could be added later.
+const (
+	stride = 1
+	edge   = 0
+)
+
 // Image is a skeleton. Sector s reads as Stored[s] if present; otherwise as
-// Stamp(s) if it lies in a run of Stamps and Stamped(s) holds; otherwise as
-// zeros. Stamps are sorted and do not overlap.
+// Stamp(s) if it lies in a run of Stamps; otherwise as zeros. Stamps are
+// sorted, do not overlap and hold no stored sector.
 type Image struct {
 	Size   int64
 	Stored map[uint64][]byte
 	Stamps []Run
-	// Stride and Edge are the stamp rule: within a run only the first and
-	// last Edge sectors and the multiples of Stride read as stamps.
-	Stride, Edge uint64
 }
 
 // Load reads the skeleton file at path.
@@ -78,12 +83,10 @@ func decode(r io.Reader) (*Image, error) {
 	if ss := binary.LittleEndian.Uint32(hdr[16:]); ss != SectorSize {
 		return nil, fmt.Errorf("sector size %d, want %d", ss, SectorSize)
 	}
-	im := &Image{
-		Size:   int64(size),
-		Stored: map[uint64][]byte{},
-		Stride: uint64(binary.LittleEndian.Uint32(hdr[20:])),
-		Edge:   uint64(binary.LittleEndian.Uint32(hdr[24:])),
+	if st, e := binary.LittleEndian.Uint32(hdr[20:]), binary.LittleEndian.Uint32(hdr[24:]); st != stride || e != edge {
+		return nil, fmt.Errorf("stamp rule stride %d edge %d, want %d and %d", st, e, stride, edge)
 	}
+	im := &Image{Size: int64(size), Stored: map[uint64][]byte{}}
 	sectors := (size + SectorSize - 1) / SectorSize
 	var u32 [4]byte
 	readU32 := func() (uint32, error) {
@@ -94,6 +97,7 @@ func decode(r io.Reader) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
+	var end uint64
 	for range runs {
 		var h [12]byte
 		if _, err := io.ReadFull(r, h[:]); err != nil {
@@ -103,6 +107,10 @@ func decode(r io.Reader) (*Image, error) {
 		if start > sectors || count > sectors-start {
 			return nil, errors.New("stored run outside the image")
 		}
+		if count == 0 || start < end {
+			return nil, errors.New("stored runs empty, unsorted or overlapping")
+		}
+		end = start + count
 		for i := range count {
 			b := make([]byte, SectorSize)
 			if _, err := io.ReadFull(r, b); err != nil {
@@ -115,17 +123,25 @@ func decode(r io.Reader) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	var end uint64
+	end = 0
 	for range n {
 		var h [16]byte
 		if _, err := io.ReadFull(r, h[:]); err != nil {
 			return nil, err
 		}
 		run := Run{binary.LittleEndian.Uint64(h[:]), binary.LittleEndian.Uint64(h[8:])}
-		if run.Start < end || run.Start > sectors || run.Count > sectors-run.Start {
-			return nil, errors.New("stamp runs unsorted or outside the image")
+		if run.Start > sectors || run.Count > sectors-run.Start {
+			return nil, errors.New("stamp run outside the image")
+		}
+		if run.Count == 0 || run.Start < end {
+			return nil, errors.New("stamp runs empty, unsorted or overlapping")
 		}
 		end = run.Start + run.Count
+		for s := range im.Stored {
+			if s >= run.Start && s < end {
+				return nil, fmt.Errorf("stamp run %+v holds stored sector %d", run, s)
+			}
+		}
 		im.Stamps = append(im.Stamps, run)
 	}
 	if _, err := r.Read(u32[:1]); err != io.EOF {
@@ -147,8 +163,8 @@ func (im *Image) Write(w io.Writer) error {
 	copy(hdr[:], magic)
 	binary.LittleEndian.PutUint64(hdr[8:], uint64(im.Size))
 	binary.LittleEndian.PutUint32(hdr[16:], SectorSize)
-	binary.LittleEndian.PutUint32(hdr[20:], uint32(im.Stride))
-	binary.LittleEndian.PutUint32(hdr[24:], uint32(im.Edge))
+	binary.LittleEndian.PutUint32(hdr[20:], stride)
+	binary.LittleEndian.PutUint32(hdr[24:], edge)
 	put(hdr[:])
 
 	keys := make([]uint64, 0, len(im.Stored))
@@ -197,15 +213,11 @@ func (im *Image) run(s uint64) (Run, bool) {
 	return Run{}, false
 }
 
-// Stamped reports whether sector s of a stamp run reads as Stamp(s): one of
-// the first or last Edge sectors of its run, or s % Stride == 0. A sector
-// outside every run is not stamped.
+// Stamped reports whether sector s reads as Stamp(s), that is whether it
+// lies in a stamp run.
 func (im *Image) Stamped(s uint64) bool {
-	r, ok := im.run(s)
-	if !ok {
-		return false
-	}
-	return s-r.Start < im.Edge || r.Start+r.Count-1-s < im.Edge || (im.Stride > 0 && s%im.Stride == 0)
+	_, ok := im.run(s)
+	return ok
 }
 
 // sectorBytes writes the logical content of sector s into dst.
@@ -267,28 +279,20 @@ func (im *Image) Materialize(f *os.File) error {
 			return err
 		}
 	}
+	// Stamp runs are written in pieces of up to 256 sectors.
+	buf := make([]byte, 256*SectorSize)
 	for _, r := range im.Stamps {
-		end := r.Start + r.Count
-		edge := min(im.Edge, r.Count)
-		var starts []uint64
-		for s := r.Start; s < r.Start+edge; s++ {
-			starts = append(starts, s)
-		}
-		for s := end - edge; s < end; s++ {
-			starts = append(starts, s)
-		}
-		if im.Stride > 0 {
-			for s := (r.Start + im.Stride - 1) / im.Stride * im.Stride; s < end; s += im.Stride {
-				starts = append(starts, s)
+		for s := r.Start; s < r.Start+r.Count && s < last; {
+			n := min(r.Start+r.Count, last, s+256) - s
+			for i := range n {
+				Stamp(s+i, buf[i*SectorSize:])
 			}
-		}
-		for _, s := range starts {
-			if im.Stored[s] == nil {
-				if err := put(s); err != nil {
-					return err
-				}
+			if _, err := f.WriteAt(buf[:n*SectorSize], int64(s)*SectorSize); err != nil {
+				return err
 			}
+			s += n
 		}
 	}
-	return nil
+	// A partial last sector was written whole; cut it back.
+	return f.Truncate(im.Size)
 }

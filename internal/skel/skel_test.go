@@ -2,6 +2,7 @@ package skel
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -22,8 +23,6 @@ func testImage() *Image {
 			0: sector(1), 1: sector(2), 2: sector(3), 40: sector(9),
 		},
 		Stamps: []Run{{Start: 10, Count: 20}, {Start: 60, Count: 3}},
-		Stride: 8,
-		Edge:   2,
 	}
 }
 
@@ -37,8 +36,8 @@ func TestSkel_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Size != im.Size || got.Stride != im.Stride || got.Edge != im.Edge {
-		t.Errorf("header %d/%d/%d, want %d/%d/%d", got.Size, got.Stride, got.Edge, im.Size, im.Stride, im.Edge)
+	if got.Size != im.Size {
+		t.Errorf("size %d, want %d", got.Size, im.Size)
 	}
 	if !slices.Equal(got.Stamps, im.Stamps) {
 		t.Errorf("stamps %v, want %v", got.Stamps, im.Stamps)
@@ -67,7 +66,61 @@ func TestSkel_RoundTrip(t *testing.T) {
 	}
 }
 
+// raw encodes a skeleton field by field, so Read can be fed invalid ones.
+type raw struct {
+	magic      string
+	size       uint64
+	sectorSize uint32
+	stride     uint32
+	edge       uint32
+	stored     [][2]uint64 // start, count; every sector filled with 0xAA
+	stamps     [][2]uint64
+	trailing   []byte
+}
+
+func (r raw) bytes(t *testing.T) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	b.WriteString(r.magic)
+	le := binary.LittleEndian
+	b.Write(le.AppendUint64(nil, r.size))
+	b.Write(le.AppendUint32(nil, r.sectorSize))
+	b.Write(le.AppendUint32(nil, r.stride))
+	b.Write(le.AppendUint32(nil, r.edge))
+	b.Write(le.AppendUint32(nil, uint32(len(r.stored))))
+	for _, s := range r.stored {
+		b.Write(le.AppendUint64(nil, s[0]))
+		b.Write(le.AppendUint32(nil, uint32(s[1])))
+		b.Write(bytes.Repeat([]byte{0xAA}, int(s[1])*SectorSize))
+	}
+	b.Write(le.AppendUint32(nil, uint32(len(r.stamps))))
+	for _, s := range r.stamps {
+		b.Write(le.AppendUint64(nil, s[0]))
+		b.Write(le.AppendUint64(nil, s[1]))
+	}
+	b.Write(r.trailing)
+	var z bytes.Buffer
+	zw := gzip.NewWriter(&z)
+	if _, err := zw.Write(b.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return z.Bytes()
+}
+
+func validRaw() raw {
+	return raw{
+		magic: "UDFSKEL1", size: 100 * SectorSize, sectorSize: SectorSize, stride: 1,
+		stored: [][2]uint64{{0, 2}, {5, 1}}, stamps: [][2]uint64{{10, 5}, {20, 80}},
+	}
+}
+
 func TestSkel_ReadRejects(t *testing.T) {
+	if _, err := Read(bytes.NewReader(validRaw().bytes(t))); err != nil {
+		t.Fatalf("valid raw skeleton rejected: %v", err)
+	}
 	var buf bytes.Buffer
 	if err := testImage().Write(&buf); err != nil {
 		t.Fatal(err)
@@ -77,6 +130,33 @@ func TestSkel_ReadRejects(t *testing.T) {
 	}
 	if _, err := Read(bytes.NewReader([]byte("not gzip"))); err == nil {
 		t.Error("non-gzip input accepted")
+	}
+	for name, mod := range map[string]func(*raw){
+		"magic":                 func(r *raw) { r.magic = "UDFSKEL0" },
+		"sector size":           func(r *raw) { r.sectorSize = 512 },
+		"stride 0":              func(r *raw) { r.stride = 0 },
+		"stride 256":            func(r *raw) { r.stride = 256 },
+		"edge 32":               func(r *raw) { r.edge = 32 },
+		"stored past end":       func(r *raw) { r.stored = append(r.stored, [2]uint64{99, 2}) },
+		"stored start past end": func(r *raw) { r.stored = append(r.stored, [2]uint64{1 << 40, 1}) },
+		"stored empty run":      func(r *raw) { r.stored = append(r.stored, [2]uint64{50, 0}) },
+		"stored unsorted":       func(r *raw) { r.stored = [][2]uint64{{5, 1}, {0, 2}} },
+		"stored overlapping":    func(r *raw) { r.stored = [][2]uint64{{0, 2}, {1, 1}} },
+		"stored duplicate":      func(r *raw) { r.stored = [][2]uint64{{5, 1}, {5, 1}} },
+		"stamp past end":        func(r *raw) { r.stamps = [][2]uint64{{10, 5}, {20, 81}} },
+		"stamp count overflow":  func(r *raw) { r.stamps = [][2]uint64{{10, ^uint64(0)}} },
+		"stamp empty run":       func(r *raw) { r.stamps = [][2]uint64{{10, 0}} },
+		"stamp unsorted":        func(r *raw) { r.stamps = [][2]uint64{{20, 80}, {10, 5}} },
+		"stamp overlapping":     func(r *raw) { r.stamps = [][2]uint64{{10, 5}, {14, 5}} },
+		"stamp duplicate":       func(r *raw) { r.stamps = [][2]uint64{{10, 5}, {10, 5}} },
+		"stamp over stored":     func(r *raw) { r.stamps = [][2]uint64{{4, 3}} },
+		"trailing data":         func(r *raw) { r.trailing = []byte{0} },
+	} {
+		r := validRaw()
+		mod(&r)
+		if _, err := Read(bytes.NewReader(r.bytes(t))); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
 
@@ -99,26 +179,16 @@ func TestSkel_ReadAtClasses(t *testing.T) {
 	if !bytes.Equal(read(2*SectorSize, SectorSize), sector(3)) {
 		t.Error("stored sector")
 	}
-	// Run 10..29, edge 2, stride 8: stamped are 10, 11, 16, 24, 28, 29.
-	for _, s := range []uint64{10, 11, 16, 24, 28, 29} {
+	// Every sector of a stamp run reads as its stamp.
+	for _, s := range []uint64{10, 11, 12, 17, 28, 29, 60, 61, 62} {
 		if !im.Stamped(s) || !bytes.Equal(read(int64(s)*SectorSize, SectorSize), stamp(s)) {
 			t.Errorf("sector %d should read as its stamp", s)
 		}
 	}
-	for _, s := range []uint64{12, 15, 17, 27} {
-		if im.Stamped(s) || !bytes.Equal(read(int64(s)*SectorSize, SectorSize), make([]byte, SectorSize)) {
-			t.Errorf("sector %d should read as zeros", s)
+	for _, s := range []uint64{3, 5, 9, 30, 32, 50, 59, 63, 99} {
+		if im.Stamped(s) {
+			t.Errorf("sector %d outside every run stamped", s)
 		}
-	}
-	// Short run: all three sectors are within the edges.
-	for _, s := range []uint64{60, 61, 62} {
-		if !im.Stamped(s) {
-			t.Errorf("sector %d of the short run is not stamped", s)
-		}
-	}
-	// Outside runs: 16 mod 8 == 0 but not in a run, so zero.
-	if im.Stamped(32) || im.Stamped(5) || im.Stamped(63) {
-		t.Error("sector outside every run stamped")
 	}
 	if !bytes.Equal(read(50*SectorSize, SectorSize), make([]byte, SectorSize)) {
 		t.Error("sector outside runs not zero")
@@ -215,8 +285,6 @@ func TestMaterialize_Sparse(t *testing.T) {
 		Size:   1 << 30,
 		Stored: map[uint64][]byte{0: sector(5), 7: sector(6)},
 		Stamps: []Run{{Start: 1000, Count: 1000}},
-		Stride: 256,
-		Edge:   32,
 	}
 	f, err := os.Create(filepath.Join(t.TempDir(), "m.img"))
 	if err != nil {
@@ -253,6 +321,7 @@ func TestMaterialize_Sparse(t *testing.T) {
 	if !ok {
 		t.Skip("no Stat_t")
 	}
+	// 2 stored and 1000 stamped sectors: about 2 MiB of data.
 	if used := sys.Blocks * 512; used > 16<<20 {
 		t.Errorf("file uses %d bytes on disk for a 1 GiB image, want sparse", used)
 	}

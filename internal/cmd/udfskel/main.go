@@ -178,7 +178,7 @@ func (j job) run(ctx context.Context, out, sevenZip, tmp string) error {
 	if err := os.WriteFile(filepath.Join(out, "expected", j.f.name+".txt"), lb.Bytes(), 0o644); err != nil { //nolint:gosec // G306: committed test data is world readable
 		return err
 	}
-	fmt.Printf("%s: wrote %d byte skeleton and %d entries (normalized %v)\n", j.f.name, gz.Len(), len(l.Entries), l.Normalized)
+	fmt.Printf("%s: wrote %d byte skeleton and %d entries (normalized %v, 7z status %s)\n", j.f.name, gz.Len(), len(l.Entries), l.Normalized, l.SevenZipStatus)
 	return nil
 }
 
@@ -202,7 +202,7 @@ func (j job) check(ctx context.Context, l skelgen.Listing, sevenZip string) erro
 	if j.f.files != 0 && l.Normalized != j.f.normalized {
 		return fmt.Errorf("self-check: normalized %v, want %v", l.Normalized, j.f.normalized)
 	}
-	onDisc, err := skelgen.SevenZipListStrict(ctx, sevenZip, j.path)
+	onDisc, err := skelgen.SevenZipList(ctx, sevenZip, j.path)
 	if err != nil {
 		var se *skelgen.SevenZipError
 		if l.Normalized && errors.As(err, &se) {

@@ -31,12 +31,22 @@ type Entry struct {
 	WindowsSHA256 string
 }
 
+// Status is how 7-Zip ended on the image the listing was taken from.
+type Status string
+
+// Statuses.
+const (
+	StatusOK           Status = "ok"
+	StatusHeadersError Status = "headers-error"
+)
+
 // Listing is an expected listing file (testdata/expected/<fixture>.txt).
 type Listing struct {
 	Fixture         string
 	ImageSize       int64
 	SevenZipVersion string
 	Normalized      bool // FID CRC lengths were normalised before 7-Zip read the image
+	SevenZipStatus  Status
 	Entries         []Entry
 }
 
@@ -48,8 +58,8 @@ func (l Listing) Write(w io.Writer) error {
 	if l.Normalized {
 		norm = "fid-crc-length"
 	}
-	fmt.Fprintf(bw, "# fixture: %s\n# image-size: %d\n# 7z: %s\n# normalized: %s\n",
-		l.Fixture, l.ImageSize, l.SevenZipVersion, norm)
+	fmt.Fprintf(bw, "# fixture: %s\n# image-size: %d\n# 7z: %s\n# normalized: %s\n# 7z-status: %s\n",
+		l.Fixture, l.ImageSize, l.SevenZipVersion, norm, l.SevenZipStatus)
 	es := slices.Clone(l.Entries)
 	slices.SortFunc(es, func(a, b Entry) int { return strings.Compare(a.Path, b.Path) })
 	for _, e := range es {
@@ -85,6 +95,13 @@ func ParseListing(r io.Reader) (Listing, error) {
 				l.ImageSize = size
 			case "7z":
 				l.SevenZipVersion = val
+			case "7z-status":
+				switch st := Status(val); st {
+				case StatusOK, StatusHeadersError:
+					l.SevenZipStatus = st
+				default:
+					return bad()
+				}
 			case "normalized":
 				switch val {
 				case "no":
@@ -153,8 +170,10 @@ func parseSLT(out []byte) (version string, entries []Entry) {
 	return version, entries
 }
 
-// SevenZipError is a run of 7-Zip that failed for a reason other than the
-// tolerated Headers Error of images with a metadata partition.
+// SevenZipError is a run of 7-Zip that failed: a non-zero exit status, or
+// no entries listed. The only failure ever accepted is exit status 2 with
+// exactly the Headers Error messages, and only when listing and extracting
+// the normalised copy of an image that 7-Zip refused (see Oracle).
 type SevenZipError struct {
 	Args   []string
 	Err    error
@@ -165,12 +184,12 @@ func (e *SevenZipError) Error() string {
 	return fmt.Sprintf("7z %s: %v\n%s", strings.Join(e.Args, " "), e.Err, e.Output)
 }
 
-// tolerated reports whether a failed 7-Zip run only reported the Headers
-// Error that 7-Zip raises for images with a metadata partition: it looks for
-// the end anchor after the last extent it read and does not expect the
-// Mirror File there (exit status 2, "Headers Error", "There are data after
-// the end of archive"). Any other error, warning or "unsupported" fails.
-func tolerated(err error, out string) bool {
+// headersErrorOnly reports whether a failed 7-Zip run reported nothing but
+// exit status 2, "Headers Error" and "There are data after the end of
+// archive": 7-Zip looks for the end anchor after the last extent it read and
+// does not expect the structures recorded after the reserve VDS there. Lines
+// of the form "key = value" (the listing) are not examined.
+func headersErrorOnly(err error, out string) bool {
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 2 || !strings.Contains(out, "Headers Error") {
 		return false
@@ -178,10 +197,10 @@ func tolerated(err error, out string) bool {
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		switch {
-		case line == "ERRORS:", line == "WARNINGS:", line == "Headers Error",
+		case strings.Contains(line, " = "),
+			line == "ERRORS:", line == "WARNINGS:", line == "Headers Error",
 			line == "There are data after the end of archive",
-			strings.HasPrefix(line, "Errors: 1"), strings.HasPrefix(line, "Warnings: 1"),
-			strings.HasPrefix(line, "Open "), strings.HasPrefix(line, "Path = "):
+			line == "Errors: 1", line == "Warnings: 1":
 		case strings.Contains(strings.ToLower(line), "error"),
 			strings.Contains(strings.ToLower(line), "unsupported"),
 			strings.Contains(strings.ToLower(line), "warning"):
@@ -191,43 +210,42 @@ func tolerated(err error, out string) bool {
 	return true
 }
 
-func run7z(ctx context.Context, sevenZip string, strict bool, args ...string) ([]byte, error) {
+// run7z runs 7-Zip. Any failure is an error, except that with allowHeaders
+// a Headers Error alone (headersErrorOnly) is returned as
+// StatusHeadersError.
+func run7z(ctx context.Context, sevenZip string, allowHeaders bool, args ...string) ([]byte, Status, error) {
 	cmd := exec.CommandContext(ctx, sevenZip, args...) //nolint:gosec // G204: the caller names the 7-Zip executable
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err := cmd.Run()
 	all := o.String() + e.String()
-	if err != nil && (strict || !tolerated(err, all)) {
-		return nil, &SevenZipError{Args: args, Err: err, Output: all}
+	switch {
+	case err == nil:
+		return o.Bytes(), StatusOK, nil
+	case allowHeaders && headersErrorOnly(err, all):
+		return o.Bytes(), StatusHeadersError, nil
 	}
-	return o.Bytes(), nil
+	return nil, "", &SevenZipError{Args: args, Err: err, Output: all}
 }
 
 // SevenZipList runs `7z l -slt -tudf` on path and returns the listed paths,
-// directory flags and sizes in 7-Zip's order.
+// directory flags and sizes in 7-Zip's order. Any 7-Zip error fails.
 func SevenZipList(ctx context.Context, sevenZip, path string) ([]Entry, error) {
-	_, es, err := sevenZipList(ctx, sevenZip, path, false)
+	_, es, _, err := sevenZipList(ctx, sevenZip, path, false)
 	return es, err
 }
 
-// SevenZipListStrict is SevenZipList without the tolerated Headers Error:
-// any non-zero exit status of 7-Zip fails. Real images that 7-Zip opens list
-// cleanly; the tolerance exists for images built by udftest.
-func SevenZipListStrict(ctx context.Context, sevenZip, path string) ([]Entry, error) {
-	_, es, err := sevenZipList(ctx, sevenZip, path, true)
-	return es, err
-}
-
-func sevenZipList(ctx context.Context, sevenZip, path string, strict bool) (string, []Entry, error) {
-	out, err := run7z(ctx, sevenZip, strict, "l", "-slt", "-tudf", path)
+func sevenZipList(ctx context.Context, sevenZip, path string, allowHeaders bool) (string, []Entry, Status, error) {
+	args := []string{"l", "-slt", "-tudf", path}
+	out, st, err := run7z(ctx, sevenZip, allowHeaders, args...)
 	if err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	v, es := parseSLT(out)
 	if len(es) == 0 {
-		return "", nil, &SevenZipError{Args: []string{"l", "-slt", "-tudf", path}, Err: errors.New("empty listing"), Output: string(out)}
+		return "", nil, "", &SevenZipError{Args: args, Err: errors.New("empty listing"), Output: string(out)}
 	}
-	return v, es, nil
+	return v, es, st, nil
 }
 
 // normalized returns a copy of im in which the FID chains of the stored
@@ -283,10 +301,12 @@ func materialize(im *skel.Image, path string) error {
 }
 
 // Oracle materialises im as a sparse file in tmpDir, lists it with 7-Zip and
-// streams every file through `7z x -so` to hash it. If 7-Zip refuses the
-// image, the listing is taken from a copy whose FID CRC lengths are
-// normalised, and Normalized is set. Fixture and ImageSize are left to the
-// caller except ImageSize, which is im.Size.
+// streams every file through `7z x -so` to hash it. Any 7-Zip error on the
+// image fails, except a refusal of an image whose FID CRC lengths can be
+// normalised: then the listing and hashes come from the normalised copy,
+// Normalized is set, and on that copy alone exit status 2 with only a
+// Headers Error is accepted and recorded in SevenZipStatus. Oracle sets
+// ImageSize; Fixture is left to the caller.
 func Oracle(ctx context.Context, im *skel.Image, sevenZip, tmpDir string) (Listing, error) {
 	dir, err := os.MkdirTemp(tmpDir, "udfskel")
 	if err != nil {
@@ -298,7 +318,7 @@ func Oracle(ctx context.Context, im *skel.Image, sevenZip, tmpDir string) (Listi
 		return Listing{}, err
 	}
 	l := Listing{ImageSize: im.Size}
-	version, entries, err := sevenZipList(ctx, sevenZip, path, false)
+	version, entries, status, err := sevenZipList(ctx, sevenZip, path, false)
 	if err != nil {
 		var se *SevenZipError
 		if !errors.As(err, &se) {
@@ -315,32 +335,38 @@ func Oracle(ctx context.Context, im *skel.Image, sevenZip, tmpDir string) (Listi
 		if err := materialize(norm, path); err != nil {
 			return Listing{}, err
 		}
-		if version, entries, err = sevenZipList(ctx, sevenZip, path, false); err != nil {
+		if version, entries, status, err = sevenZipList(ctx, sevenZip, path, true); err != nil {
 			return Listing{}, fmt.Errorf("after normalising %d FIDs: %w", changed, err)
 		}
 		l.Normalized = true
 	}
 	l.SevenZipVersion = version
-	if err := hashEntries(ctx, sevenZip, path, entries); err != nil {
+	xstatus, err := hashEntries(ctx, sevenZip, path, entries, l.Normalized)
+	if err != nil {
 		return Listing{}, err
 	}
+	if xstatus != StatusOK {
+		status = xstatus
+	}
+	l.SevenZipStatus = status
 	l.Entries = entries
 	return l, nil
 }
 
 // hashEntries streams `7z x -so`, which writes the files in listing order,
-// and fills SHA256 and WindowsSHA256 of the file entries.
-func hashEntries(ctx context.Context, sevenZip, path string, entries []Entry) error {
+// and fills SHA256 and WindowsSHA256 of the file entries. The stream must
+// hold exactly the listed bytes.
+func hashEntries(ctx context.Context, sevenZip, path string, entries []Entry, allowHeaders bool) (Status, error) {
 	args := []string{"x", "-so", "-tudf", "-bd", path}
 	cmd := exec.CommandContext(ctx, sevenZip, args...) //nolint:gosec // G204: the caller names the 7-Zip executable
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return "", err
 	}
 	var errOut bytes.Buffer
 	cmd.Stderr = &errOut
 	if err := cmd.Start(); err != nil {
-		return err
+		return "", err
 	}
 	br := bufio.NewReaderSize(stdout, 1<<20)
 	var herr error
@@ -361,11 +387,14 @@ func hashEntries(ctx context.Context, sevenZip, path string, entries []Entry) er
 	} else {
 		_, _ = io.Copy(io.Discard, br)
 	}
-	werr := cmd.Wait()
-	if werr != nil && !tolerated(werr, errOut.String()) {
-		return &SevenZipError{Args: args, Err: werr, Output: errOut.String()}
+	status := StatusOK
+	if werr := cmd.Wait(); werr != nil {
+		if !allowHeaders || !headersErrorOnly(werr, errOut.String()) {
+			return "", &SevenZipError{Args: args, Err: werr, Output: errOut.String()}
+		}
+		status = StatusHeadersError
 	}
-	return herr
+	return status, herr
 }
 
 func hashFile(r io.Reader, e *Entry) error {
