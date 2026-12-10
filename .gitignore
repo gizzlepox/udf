@@ -1,0 +1,17 @@
+# Agent and editor state
+.superpowers/
+.idea/
+.vscode/
+
+# Build and test output
+/bin/
+/dist/
+*.test
+*.out
+*.prof
+coverage.*
+
+# Real disc images are never committed; fixtures are skeletons (*.skel.gz)
+*.iso
+*.img
+*.ISO
