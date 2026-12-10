@@ -7,6 +7,47 @@
 // the UDF specification ECMA TR/112 (UDF revisions 1.02 to 2.60). The
 // standards are listed in docs/references.md.
 //
+// # Usage
+//
+// [Open] reads the volume structure and returns an [*FS], the default file
+// set of the volume. It implements [io/fs.FS], [io/fs.ReadDirFS],
+// [io/fs.StatFS], [io/fs.ReadFileFS] and [io/fs.ReadLinkFS], so the
+// functions of [io/fs] work on it:
+//
+//	img, err := os.Open("disc.iso")
+//	if err != nil {
+//		return err
+//	}
+//	defer img.Close()
+//	st, err := img.Stat()
+//	if err != nil {
+//		return err
+//	}
+//	fsys, err := udf.Open(img, st.Size())
+//	if err != nil {
+//		return err
+//	}
+//	err = fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, err error) error {
+//		if err != nil {
+//			return err
+//		}
+//		fmt.Println(path)
+//		return nil
+//	})
+//
+// [FS.OpenFile] returns a [*File], whose ReadAt reads any part of a file of
+// any size and is safe for concurrent use; Read, Seek and WriteTo read it
+// sequentially. [FS.VolumeInfo] describes the volume.
+//
+// Paths follow [io/fs]: unrooted, slash separated and case-sensitive. A
+// name recorded on the disc that is no valid path element (it contains a
+// slash, for example) is listed under the name UDF 2.50 4.2.2.1.5
+// translates it to. Hidden files are listed (UDF 2.50 3.3.1.1.2).
+// Symbolic links are followed inside the volume by Open, Stat, ReadDir and
+// ReadFile, and reported as links by Lstat, ReadLink and directory
+// listings. Modes map the permissions of ECMA-167 4/14.9.5 and the file
+// types of 4/14.6.6; times are in UTC.
+//
 // # Supported volumes
 //
 // UDF revisions 1.02, 1.50, 2.00, 2.01, 2.50 and 2.60 are accepted, with the
