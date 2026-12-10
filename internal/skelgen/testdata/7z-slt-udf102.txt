@@ -1,0 +1,236 @@
+
+7-Zip 26.00 (x64) : Copyright (c) 1999-2026 Igor Pavlov : 2026-02-12
+ 64-bit locale=en_US.UTF-8 Threads:22 OPEN_MAX:524288, ASM
+
+Scanning the drive for archives:
+1 file, 2439249920 bytes (2327 MiB)
+
+Listing archive: sample.iso
+
+--
+Path = sample.iso
+Type = Udf
+Physical Size = 2439249920
+Version = 1.02
+Cluster Size = 2048
+Sector Size = 2048
+Created = 2010-08-02 18:00:36.000000
+Modified = 2010-08-02 18:00:36.000000
+Comment = 
+{
+Primary Volumes:
+  PrimaryVolumeDescriptorNumber: 0
+  VolumeSequenceNumber: 1
+  VolumeId: DIE_ZERTANZTEN_SCHUHE
+  VolumeSetId: 9011141EAPPLEDSPDIE_ZERTANZTEN_SCHUHE
+  ApplicationId: 
+  ImplementationId: *Apple Computer, Inc.
+Partitions:
+  PartitionIndex: 0
+  PartitionNumber: 0
+  ContentsId: +NSR02
+  ImplementationId: *Apple Computer, Inc.
+  AccessType: Read-Only
+  Size: 2438711296
+  Pos: 536576
+Logical Volumes:
+  Id: DIE_ZERTANZTEN_SCHUHE
+  BlockSize: 2048
+  DomainId: *OSTA UDF Compliant::1.02
+  ImplementationId: *Apple Computer, Inc.
+  Partition Maps:
+    PartitionMap: 0
+    Type: 1
+    VolumeSequenceNumber: 1
+    PartitionNumber: 0
+  File Sets:
+    FileSetNumber: 0
+    FileSetDescNumber: 0
+    LogicalVolumeId: DIE_ZERTANZTEN_SCHUHE
+    Id: DIE_ZERTANZTEN_SCHUHE
+    CopyrightId: 
+    AbstractId: 
+    DomainId: *OSTA UDF Compliant::1.02
+}
+
+----------
+Path = VIDEO_TS
+Folder = +
+Size = 
+Packed Size = 
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VIDEO_TS.IFO
+Folder = -
+Size = 16384
+Packed Size = 16384
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VIDEO_TS.VOB
+Folder = -
+Size = 157696
+Packed Size = 157696
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VIDEO_TS.BUP
+Folder = -
+Size = 16384
+Packed Size = 16384
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_01_0.IFO
+Folder = -
+Size = 53248
+Packed Size = 53248
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_01_0.VOB
+Folder = -
+Size = 134907904
+Packed Size = 134907904
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_01_1.VOB
+Folder = -
+Size = 1073565696
+Packed Size = 1073565696
+Modified = 2010-08-02 10:10:01.000000
+Accessed = 2010-08-02 10:10:01.000000
+Created = 
+Metadata Changed = 2010-08-02 10:10:01.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_01_2.VOB
+Folder = -
+Size = 977891328
+Packed Size = 977891328
+Modified = 2010-08-02 10:11:15.000000
+Accessed = 2010-08-02 10:11:15.000000
+Created = 
+Metadata Changed = 2010-08-02 10:11:15.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_01_0.BUP
+Folder = -
+Size = 53248
+Packed Size = 53248
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_02_0.IFO
+Folder = -
+Size = 22528
+Packed Size = 22528
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_02_0.VOB
+Folder = -
+Size = 157696
+Packed Size = 157696
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_02_1.VOB
+Folder = -
+Size = 203636736
+Packed Size = 203636736
+Modified = 2010-08-02 10:11:23.000000
+Accessed = 2010-08-02 10:11:23.000000
+Created = 
+Metadata Changed = 2010-08-02 10:11:23.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_02_0.BUP
+Folder = -
+Size = 22528
+Packed Size = 22528
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_03_0.IFO
+Folder = -
+Size = 18432
+Packed Size = 18432
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_03_0.VOB
+Folder = -
+Size = 157696
+Packed Size = 157696
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_03_1.VOB
+Folder = -
+Size = 47921152
+Packed Size = 47921152
+Modified = 2010-08-02 10:11:28.000000
+Accessed = 2010-08-02 10:11:28.000000
+Created = 
+Metadata Changed = 2010-08-02 10:11:28.000000
+Links = 1
+
+Path = VIDEO_TS/VTS_03_0.BUP
+Folder = -
+Size = 18432
+Packed Size = 18432
+Modified = 2010-08-02 10:29:22.000000
+Accessed = 2010-08-02 10:29:22.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:22.000000
+Links = 1
+
+Path = AUDIO_TS
+Folder = +
+Size = 
+Packed Size = 
+Modified = 2010-08-02 10:29:14.000000
+Accessed = 2010-08-02 10:29:14.000000
+Created = 
+Metadata Changed = 2010-08-02 10:29:14.000000
+Links = 1
+
