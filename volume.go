@@ -84,16 +84,18 @@ func readVolume(rd *reader) (*volume, error) {
 		return nil, err
 	}
 
+	// UDF 2.50 2.2.4.3 NOTE: without "*OSTA UDF Compliant" an implementation
+	// may deny the user access to the logical volume. An all zero field,
+	// which 2.2.4.3 says is ignored, is denied too: it carries no revision
+	// for the gate.
 	if !v.lvd.Domain.Is(domainUDF) {
 		return nil, fmt.Errorf("%w: logical volume domain %q, want %q (UDF 2.50 2.2.4.3)",
 			ErrNotUDF, v.lvd.Domain.String(), domainUDF)
 	}
-	// A damaged integrity sequence does not fail the volume; it only feeds
-	// the revision gate (design 6.2).
+	// A damaged integrity sequence does not fail the volume; the last LVID
+	// verified before the damage still feeds the revision gate (design 6.2).
 	v.lvid, err = readLVID(rd, v.lvd.Integrity)
-	if isCorrupt(err) {
-		v.lvid = nil
-	} else if err != nil {
+	if err != nil && !isCorrupt(err) {
 		return nil, err
 	}
 	if v.revision, err = checkRevision(v.lvd, v.lvid); err != nil {
@@ -110,32 +112,24 @@ func readVolume(rd *reader) (*volume, error) {
 
 // checkPartitions verifies the volume set and the partitions of the logical
 // volume. A Volume Sequence Number other than 1 in the PVD, or a partition
-// map on another volume, is a multi-volume set (ECMA-167 3/8.6). Every
-// partition a Type 1 or Metadata Partition Map references must have a
-// prevailing Partition Descriptor (3/10.7.2.4) whose contents are +NSR02 or
-// +NSR03 (3/10.5.5) and which lies inside the image (3/8.7). Other map types
-// are left to the partition layer.
+// map on another volume, is a multi-volume set (ECMA-167 3/8.6). The
+// Partition Descriptor of every partition a Type 1 or Metadata Partition Map
+// references (present, checked by readSequence) must have contents +NSR02 or
+// +NSR03 (3/10.5.5) and lie inside the image (3/8.7). Other map types are
+// left to the partition layer.
 func (v *volume) checkPartitions() error {
 	multi := &UnsupportedError{Feature: "multi-volume set", Section: "ECMA-167 3/8.6"}
 	if v.pvd.VolSeq != 1 {
 		return multi
 	}
-	for i, m := range v.lvd.Maps {
-		if m.Type != 1 && m.Metadata == nil {
+	for _, m := range v.lvd.Maps {
+		if !physicalMap(m) {
 			continue
 		}
 		if m.VolSeq != v.pvd.VolSeq {
 			return multi
 		}
-		pd, ok := v.pds[m.Number]
-		if !ok {
-			return &udferr.CorruptError{
-				Structure: "Logical Volume Descriptor", Section: "ECMA-167 3/10.7.2.4",
-				Offset: offsetOf(uint64(v.lvd.Tag.Location)),
-				Reason: "partition map " + strconv.Itoa(i) + " references partition " +
-					strconv.Itoa(int(m.Number)) + ", which has no Partition Descriptor",
-			}
-		}
+		pd := v.pds[m.Number]
 		if !pd.Contents.Is("+NSR02") && !pd.Contents.Is("+NSR03") {
 			return &UnsupportedError{Feature: "partition contents", Section: "ECMA-167 3/10.5.5"}
 		}
@@ -153,14 +147,38 @@ func (v *volume) checkPartitions() error {
 	return nil
 }
 
-// readSequence reads the Volume Descriptor Sequence of ext and selects the
-// prevailing descriptors.
+// physicalMap reports whether partition map m is a Type 1 map (ECMA-167
+// 3/10.7.2) or a Metadata Partition Map (UDF 2.50 2.2.10), the maps whose
+// Partition Number this layer checks.
+func physicalMap(m desc.PartitionMap) bool {
+	return m.Type == 1 || m.Metadata != nil
+}
+
+// readSequence reads the Volume Descriptor Sequence of ext, selects the
+// prevailing descriptors and requires a Partition Descriptor for every
+// partition a Type 1 or Metadata Partition Map references (ECMA-167
+// 3/10.7.2.4), so that a sequence lacking one falls back to the reserve
+// like any other damage.
 func readSequence(rd *reader, ext desc.ExtentAD) (desc.PVD, desc.LVD, map[uint16]desc.PD, error) {
 	res, err := readVDS(rd, ext)
 	if err != nil {
 		return desc.PVD{}, desc.LVD{}, nil, err
 	}
-	return prevailing(res)
+	pvd, lvd, pds, err := prevailing(res)
+	if err != nil {
+		return desc.PVD{}, desc.LVD{}, nil, err
+	}
+	for i, m := range lvd.Maps {
+		if _, ok := pds[m.Number]; physicalMap(m) && !ok {
+			return desc.PVD{}, desc.LVD{}, nil, &udferr.CorruptError{
+				Structure: "Logical Volume Descriptor", Section: "ECMA-167 3/10.7.2.4",
+				Offset: offsetOf(uint64(lvd.Tag.Location)),
+				Reason: "partition map " + strconv.Itoa(i) + " references partition " +
+					strconv.Itoa(int(m.Number)) + ", which has no Partition Descriptor",
+			}
+		}
+	}
+	return pvd, lvd, pds, nil
 }
 
 // isCorrupt reports whether err is a verification failure, as opposed to
@@ -444,7 +462,9 @@ func prevailing(res *vdsResult) (desc.PVD, desc.LVD, map[uint16]desc.PD, error) 
 // with a Next Integrity Extent (3/10.10.4) at that extent. An extent of
 // length 0 yields nil. At most 64 extents are followed (design 9); a
 // pointer back into sectors already read is a loop. Any descriptor that
-// fails verification is a *CorruptError.
+// fails verification is a *CorruptError; it is returned together with the
+// last LVID verified before it (nil if none), which was processed and so
+// stays the best known prevailing descriptor.
 func readLVID(rd *reader, ext desc.ExtentAD) (*desc.LVID, error) {
 	const what, section = "Logical Volume Integrity Sequence", "ECMA-167 3/8.8.2"
 	var last *desc.LVID
@@ -452,25 +472,25 @@ func readLVID(rd *reader, ext desc.ExtentAD) (*desc.LVID, error) {
 	for extents := 0; ext.Length != 0; extents++ {
 		n, end := extentSectors(ext)
 		if extents == maxLVIDExtents {
-			return nil, limitError(what, section, n)
+			return last, limitError(what, section, n)
 		}
 		seen = append(seen, [2]uint64{n, n})
 		ext = desc.ExtentAD{}
 		for ; n < end && ext.Length == 0; n++ {
 			if seen.has(n) {
-				return nil, loopError(what, "ECMA-167 3/10.10.4", n)
+				return last, loopError(what, "ECMA-167 3/10.10.4", n)
 			}
 			seen[len(seen)-1][1] = n + 1
 			b, err := rd.readSectors(n, 1, what, section)
 			if err != nil {
-				return nil, err
+				return last, err
 			}
 			if isZero(b) {
 				return last, nil
 			}
 			l, done, err := integrityDescriptor(b, n)
 			if err != nil {
-				return nil, udferr.WithOffset(err, offsetOf(n))
+				return last, udferr.WithOffset(err, offsetOf(n))
 			}
 			if done {
 				return last, nil

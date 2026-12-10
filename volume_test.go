@@ -268,6 +268,23 @@ func TestCheckVRS_NotUDF(t *testing.T) {
 	far.SetSector(17+maxVRSSectors, vsd("NSR03"))
 	far.SetSector(18+maxVRSSectors, vsd("TEA01"))
 
+	// The extended area ends in the 65th sector, one past the scan.
+	edge := udftest.NewImage(512)
+	for n := uint64(16); n < 16+maxVRSSectors-2; n++ {
+		edge.SetSector(n, vsd("CD001"))
+	}
+	edge.SetSector(16+maxVRSSectors-2, vsd("BEA01"))
+	edge.SetSector(16+maxVRSSectors-1, vsd("NSR03"))
+	edge.SetSector(16+maxVRSSectors, vsd("TEA01"))
+
+	// TEA01 closes an extended area without NSR; an NSR after it is
+	// outside every extended area.
+	reset := udftest.NewImage(512)
+	reset.SetSector(16, vsd("BEA01"))
+	reset.SetSector(17, vsd("TEA01"))
+	reset.SetSector(18, vsd("NSR03"))
+	reset.SetSector(19, vsd("TEA01"))
+
 	tiny := udftest.NewImage(17)
 	tiny.SetSector(16, vsd("BEA01"))
 
@@ -282,6 +299,8 @@ func TestCheckVRS_NotUDF(t *testing.T) {
 		{"NSR outside the extended area", outside},
 		{"no TEA01", open},
 		{"beyond the scan limit", far},
+		{"TEA01 one past the scan limit", edge},
+		{"NSR after a closed extended area", reset},
 		{"image ends in the VRS", tiny},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -293,6 +312,24 @@ func TestCheckVRS_NotUDF(t *testing.T) {
 				t.Errorf("readVolume = %v, want ErrNotUDF", err)
 			}
 		})
+	}
+}
+
+func TestCheckVRS_ScanLimit(t *testing.T) {
+	// The extended area in the last three of the 64 sectors scanned.
+	im := udftest.NewImage(512)
+	for n := uint64(16); n < 16+maxVRSSectors-3; n++ {
+		b := make([]byte, udftest.SectorSize)
+		copy(b[1:], "CD001\x01")
+		im.SetSector(n, b)
+	}
+	for i, id := range []string{"BEA01", "NSR03", "TEA01"} {
+		b := make([]byte, udftest.SectorSize)
+		copy(b[1:], id+"\x01")
+		im.SetSector(16+maxVRSSectors-3+uint64(i), b)
+	}
+	if err := checkVRS(testReader(t, im, im.Size())); err != nil {
+		t.Fatalf("checkVRS = %v", err)
 	}
 }
 
@@ -430,6 +467,21 @@ func TestReadVDS_ReserveFallback(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("main sequence beyond the image end", func(t *testing.T) {
+		im, lay := buildImage(t, udftest.Spec{})
+		for _, a := range lay.Anchors {
+			im.Patch(a, 16, extentAD(16*sectorSize, uint32(im.Size()/sectorSize+10)))
+			im.Retag(a, 0)
+		}
+		v, err := openVolume(t, im, im.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !v.usedReserve {
+			t.Error("usedReserve is false")
+		}
+	})
 
 	t.Run("missing PVD in the main sequence", func(t *testing.T) {
 		im, lay := buildImage(t, udftest.Spec{})
@@ -660,6 +712,17 @@ func TestReadVDS_VDPLoop(t *testing.T) {
 	}
 }
 
+func TestReadVDS_VDPLoopBackward(t *testing.T) {
+	// A at 100 points to B at 50, B points back to A.
+	im := udftest.NewImage(512)
+	im.SetSector(100, vdSector(desc.TagVDP, 100, func(b []byte) { copy(b[20:], extentAD(16*sectorSize, 50)) }))
+	im.SetSector(50, vdSector(desc.TagVDP, 50, func(b []byte) { copy(b[20:], extentAD(16*sectorSize, 100)) }))
+	_, err := readVDS(testReader(t, im, im.Size()), desc.ExtentAD{Length: 16 * sectorSize, Location: 100})
+	if ce := wantCorrupt(t, err); ce.Reason == "limit" || ce.Section != "ECMA-167 3/10.3.3" {
+		t.Errorf("error %v, want a loop at ECMA-167 3/10.3.3", err)
+	}
+}
+
 func TestReadVDS_DescriptorLimit(t *testing.T) {
 	const start = 32
 	fill := func(n int) *udftest.Image {
@@ -876,11 +939,20 @@ func TestLVD_BlockSize4096(t *testing.T) {
 }
 
 func TestLVD_ForeignDomain(t *testing.T) {
-	for _, id := range []string{"*Foreign Domain", "*OSTA UDF Compliant2", ""} {
-		t.Run(id, func(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		entity []byte // the 32-byte Domain Identifier at LVD byte 216
+	}{
+		{"*Foreign Domain", udftest.EntityID("*Foreign Domain", udftest.DomainSuffix(0x0250, 0))},
+		{"*OSTA UDF Compliant2", udftest.EntityID("*OSTA UDF Compliant2", udftest.DomainSuffix(0x0250, 0))},
+		// All zero: UDF 2.50 2.2.4.3 says the field is then ignored, and its
+		// NOTE lets an implementation deny access; this one does.
+		{"all zero", make([]byte, 32)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			im, lay := buildImage(t, udftest.Spec{})
 			for _, n := range []uint64{lay.MainVDS.LVD, lay.ReserveVDS.LVD} {
-				im.Patch(n, 216, udftest.EntityID(id, udftest.DomainSuffix(0x0250, 0)))
+				im.Patch(n, 216, tt.entity)
 				im.Retag(n, 0)
 			}
 			if _, err := openVolume(t, im, im.Size()); !errors.Is(err, ErrNotUDF) {
@@ -970,10 +1042,24 @@ func TestVolume_MultiVolume(t *testing.T) {
 func TestVolume_Partitions(t *testing.T) {
 	t.Run("map without a Partition Descriptor", func(t *testing.T) {
 		im, lay := buildImage(t, udftest.Spec{})
-		putU16(im, lay.MainVDS.LVD, 440+4, 7)
-		im.Retag(lay.MainVDS.LVD, 0)
+		for _, n := range []uint64{lay.MainVDS.LVD, lay.ReserveVDS.LVD} {
+			putU16(im, n, 440+4, 7)
+			im.Retag(n, 0)
+		}
 		_, err := openVolume(t, im, im.Size())
 		wantCorrupt(t, err)
+	})
+	t.Run("map without a Partition Descriptor in the main sequence only", func(t *testing.T) {
+		im, lay := buildImage(t, udftest.Spec{})
+		putU16(im, lay.MainVDS.PD, 22, 7) // the PD numbers partition 7, the map names 0
+		im.Retag(lay.MainVDS.PD, 0)
+		v, err := openVolume(t, im, im.Size())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !v.usedReserve {
+			t.Error("usedReserve is false")
+		}
 	})
 	t.Run("partition contents", func(t *testing.T) {
 		im, lay := buildImage(t, udftest.Spec{})
@@ -1084,13 +1170,14 @@ func TestReadLVID_ChainAndLoop(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("readLVID did not return")
 		}
-		// A damaged integrity sequence does not fail the volume.
+		// A damaged integrity sequence does not fail the volume; the last
+		// LVID verified before the damage is kept (ECMA-167 3/8.8.2).
 		v, err := openVolume(t, im, im.Size())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v.lvid != nil {
-			t.Errorf("volume LVID %+v, want nil", v.lvid)
+		if v.lvid == nil || v.lvid.Tag.Location != next {
+			t.Errorf("volume LVID %+v, want the one at %d", v.lvid, next)
 		}
 	})
 
@@ -1134,6 +1221,27 @@ func TestReadLVID_ChainAndLoop(t *testing.T) {
 		}
 		if v.lvid != nil {
 			t.Errorf("volume LVID %+v, want nil", v.lvid)
+		}
+	})
+
+	t.Run("damaged later extent keeps the earlier LVID", func(t *testing.T) {
+		// The LVID at 64 requires UDF 3.00 to read and names an extent at
+		// 100 that holds garbage: the gate still sees 3.00.
+		im, lay := buildImage(t, udftest.Spec{})
+		putU16(im, lay.LVID, 80+8+40, 0x0300)
+		im.Patch(lay.LVID, 32, extentAD(4*sectorSize, next))
+		im.Retag(lay.LVID, 0)
+		garbage := make([]byte, sectorSize)
+		garbage[0] = 0xAA
+		im.SetSector(next, garbage)
+		l, err := readLVID(testReader(t, im, im.Size()), ext(lay))
+		wantCorrupt(t, err)
+		if l == nil || uint64(l.Tag.Location) != lay.LVID {
+			t.Errorf("readLVID returned %+v with the error, want the LVID at %d", l, lay.LVID)
+		}
+		_, err = openVolume(t, im, im.Size())
+		if ue := wantUnsupported(t, err, "minimum UDF read revision"); ue.Revision != 0x0300 {
+			t.Errorf("Revision %#04x, want 0x0300", ue.Revision)
 		}
 	})
 
