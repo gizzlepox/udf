@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 
 	"github.com/gizzlepox/udf/internal/cs0"
@@ -24,12 +25,11 @@ type dirent struct {
 // directory is a parsed directory (ECMA-167 4/8.6).
 type directory struct {
 	entries []dirent       // FID order, deleted and parent FIDs removed
-	byName  map[string]int // recorded names and translated names (recorded wins)
+	byName  map[string]int // listed names, then decoded identifiers of translated entries where free
 }
 
-// lookup returns the entry called name: a recorded name first, then a
-// name made by the translation (UDF 2.50 4.2.2.1: "a match in the primary
-// namespace should be preferred").
+// lookup returns the entry listed as name; failing that, the translated
+// entry whose decoded identifier is name (UDF 2.50 4.2.2.1).
 func (d *directory) lookup(name string) (dirent, bool) {
 	i, ok := d.byName[name]
 	if !ok {
@@ -199,7 +199,10 @@ func (s *space) readFSDBlock(at desc.LBAddr) (fsd desc.FSD, end bool, err error)
 // 3.3.1.1.2). Names are OSTA CS0 (UDF 2.50 2.1.1) decoded to UTF-8 and
 // translated when they are not valid io/fs names (cs0.FileName, UDF 2.50
 // 4.2.2.1.5). Two live entries with the same final name are a
-// *CorruptError (UDF 2.50 2.3.4.6). The Directory bit is recorded; the
+// *CorruptError when their identifiers decode to the same Unicode name (UDF
+// 2.50 2.3.4.6), else an *UnsupportedError: a recorded name equal to the
+// name the translation made for another identifier is valid on the medium
+// but cannot be listed twice in one io/fs directory (UDF 2.50 4.2.2.1). The Directory bit is recorded; the
 // caller checks it against the file type of the entry it names.
 func (s *space) readDirectory(e *entry) (*directory, error) {
 	const dirSection = "ECMA-167 4/8.6"
@@ -220,7 +223,8 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 		return nil, err
 	}
 	d := &directory{byName: map[string]int{}}
-	var recorded []string // recorded names of translated entries, by entry
+	var recorded []string  // decoded identifiers of translated entries, by entry
+	var idUnits [][]uint16 // identifier units, by entry
 	fids := 0
 	// Mirror repair of the FID at byte rep.at: the blocks from the one
 	// holding it up to byte rep.next were read again through the Metadata
@@ -309,10 +313,15 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 		if err != nil {
 			return nil, bad("UDF 2.50 2.1.1", "file identifier: "+err.Error())
 		}
-		if _, dup := d.byName[name]; dup {
-			return nil, bad("UDF 2.50 2.3.4.6", "a second entry named "+strconv.Quote(name))
+		units, _, _ := cs0.Units(f.Identifier) // checked above
+		if j, dup := d.byName[name]; dup {
+			if slices.Equal(units, idUnits[j]) {
+				return nil, bad("UDF 2.50 2.3.4.6", "a second entry named "+strconv.Quote(name))
+			}
+			return nil, &UnsupportedError{Feature: "name collision after translation", Section: "UDF 2.50 4.2.2.1"}
 		}
 		d.byName[name] = len(d.entries)
+		idUnits = append(idUnits, units)
 		rec := ""
 		if translated {
 			rec, _ = cs0.Decode(f.Identifier) // Units succeeded, so Decode does
@@ -324,16 +333,18 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 			hidden: f.Characteristics&desc.FIDHidden != 0,
 		})
 	}
-	// byName holds the final names, unique. The recorded names of the
-	// translated entries are primary names too (UDF 2.50 4.2.2.1) and win
-	// over the generated names; a recorded name already taken by an entry
-	// that needs no translation stays with it, and the names "", "." and
-	// ".." are never looked up.
+	// byName holds the listed names, unique, and each owns its key: a
+	// listed name always opens the entry listed under it. The decoded
+	// identifier of a translated entry is not a name of the medium (it is
+	// invalid for io/fs, or holds U+FFFD for an unpaired surrogate; UDF
+	// 2.50 4.2.2.1), so it is added only when its key is free, so that
+	// lookup of a name such as "a/b.txt" still finds the entry; the names
+	// "", "." and ".." are never keys.
 	for i, rec := range recorded {
 		if rec == "" || rec == "." || rec == ".." {
 			continue
 		}
-		if j, ok := d.byName[rec]; !ok || d.entries[j].translated && d.entries[j].name == rec {
+		if _, ok := d.byName[rec]; !ok {
 			d.byName[rec] = i
 		}
 	}

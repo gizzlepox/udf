@@ -2,7 +2,9 @@ package udf
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"sort"
 	"strings"
@@ -209,6 +211,22 @@ func nextExtent(n, b uint32) []byte {
 	return udftest.LongAD(n*sectorSize, 0, b, 0)
 }
 
+// lvdFileSet is the byte position of the File Set Descriptor extent in
+// the Logical Volume Contents Use of a Logical Volume Descriptor (ECMA-167
+// figure 3/7, 4/3.1; UDF 2.50 2.2.4.4).
+const lvdFileSet = 248
+
+// setFileSetExtent makes the File Set Descriptor extent the Logical Volume
+// Descriptors of lay name n blocks long.
+func setFileSetExtent(im *udftest.Image, lay *udftest.Layout, n uint32) {
+	for _, vds := range []udftest.VDS{lay.MainVDS, lay.ReserveVDS} {
+		if vds.LVD != 0 {
+			im.Patch(vds.LVD, lvdFileSet, u32(n*sectorSize))
+			im.Retag(vds.LVD, 0)
+		}
+	}
+}
+
 // setNext rewrites the Next Extent of the FSD at block b of partition 0.
 func setNext(im *udftest.Image, lay *udftest.Layout, b uint32, next []byte) {
 	n := uint64(lay.PartitionStart) + uint64(b)
@@ -316,8 +334,16 @@ func TestFileSet_UnrecordedEnds(t *testing.T) {
 			setNext(im, lay, lay.FSDBlock, nextExtent(3, x))
 		}, 0},
 		{"terminating descriptor", func(im *udftest.Image, lay *udftest.Layout, _ uint32) {
-			putFSD(im, lay, lay.FSDBlock+2, 7, 0, nil) // after the builder's TD at FSDBlock+1
+			// The extent holds the FSD, the builder's TD and an FSD after it.
+			setFileSetExtent(im, lay, 3)
+			putFSD(im, lay, lay.FSDBlock+2, 7, 0, nil)
 		}, 0},
+		{"no terminating descriptor", func(im *udftest.Image, lay *udftest.Layout, _ uint32) {
+			// Control for the case above: without the TD the FSD is read.
+			setFileSetExtent(im, lay, 3)
+			putFSD(im, lay, lay.FSDBlock+1, 0, 1, nil)
+			putFSD(im, lay, lay.FSDBlock+2, 7, 0, nil)
+		}, 7},
 		{"end of extent", func(im *udftest.Image, lay *udftest.Layout, x uint32) {
 			putFSD(im, lay, x, 1, 0, nil)
 			putFSD(im, lay, x+1, 7, 0, nil)
@@ -774,11 +800,11 @@ func TestReadDirectory_Translated(t *testing.T) {
 	}
 }
 
-func TestReadDirectory_RecordedWins(t *testing.T) {
-	// "\uFFFDx" is the recorded name of the file whose identifier has an
-	// unpaired surrogate (decoded as U+FFFD) and the final name of a file
-	// recorded with U+FFFD itself; the latter is a primary name and wins
-	// (UDF 2.50 4.2.2.1).
+func TestReadDirectory_ListedNameWinsOverDecoded(t *testing.T) {
+	// "\uFFFDx" is the decoded identifier of the file whose identifier has
+	// an unpaired surrogate (decoded as U+FFFD) and the listed name of a
+	// file recorded with U+FFFD itself; the listed name owns the key (UDF
+	// 2.50 4.2.2.1).
 	im, lay := buildImage(t, udftest.Spec{Root: udftest.Dir{Children: []udftest.Node{
 		udftest.File{Name: "lone", NameBytes: []byte{16, 0xD8, 0x00, 0, 'x'}},
 		udftest.File{Name: "\uFFFDx", NameID: 16},
@@ -797,10 +823,9 @@ func TestReadDirectory_RecordedWins(t *testing.T) {
 func TestReadDirectory_Duplicate(t *testing.T) {
 	slashName := "a_b#" + nameCRC(utf16.Encode([]rune("a/b.txt"))) + ".txt"
 	cases := map[string][]udftest.Node{
-		"same name":         {udftest.File{Name: "x"}, udftest.File{Name: "y", NameBytes: []byte{8, 'x'}}},
-		"8 and 16 bits":     {udftest.File{Name: "x"}, udftest.File{Name: "y", NameBytes: udftest.CS0("x", 16)}},
-		"file and dir":      {udftest.Dir{Name: "x"}, udftest.File{Name: "x"}},
-		"recorded and made": {udftest.File{Name: slashName}, udftest.File{Name: "a/b.txt"}},
+		"same name":     {udftest.File{Name: "x"}, udftest.File{Name: "y", NameBytes: []byte{8, 'x'}}},
+		"8 and 16 bits": {udftest.File{Name: "x"}, udftest.File{Name: "y", NameBytes: udftest.CS0("x", 16)}},
+		"file and dir":  {udftest.Dir{Name: "x"}, udftest.File{Name: "x"}},
 	}
 	for name, kids := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -811,6 +836,15 @@ func TestReadDirectory_Duplicate(t *testing.T) {
 				t.Errorf("error %v, want UDF 2.50 2.3.4.6", err)
 			}
 		})
+	}
+	// A recorded name equal to the name generated for another identifier:
+	// valid on the medium, not representable in one io/fs directory.
+	im, lay := buildImage(t, udftest.Spec{Root: udftest.Dir{Children: []udftest.Node{
+		udftest.File{Name: slashName}, udftest.File{Name: "a/b.txt"},
+	}}})
+	_, err := dirAt(t, mustSpace(t, im, im.Size()), lay, ".")
+	if ue := wantUnsupported(t, err, "name collision after translation"); ue.Section != "UDF 2.50 4.2.2.1" {
+		t.Errorf("Section %q", ue.Section)
 	}
 }
 
@@ -933,7 +967,41 @@ func TestReadDirectory_NotDirectory(t *testing.T) {
 	_, lay, s := smallDir(t, "f")
 	e := mustEntry(t, s, icbOf(lay))
 	_, err := s.readDirectory(e)
+	if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/14.6.6" {
+		t.Errorf("Section %q", ce.Section)
+	}
+}
+
+func TestReadDirectory_EmbeddedErrorOffset(t *testing.T) {
+	im, lay := buildImage(t, udftest.Spec{Root: udftest.Dir{Children: []udftest.Node{
+		udftest.Dir{Name: "e", Embedded: true, Children: []udftest.Node{udftest.File{Name: "x"}}},
+	}}})
+	n := lay.Entries["e"].Sector
+	// Damage the identifier of the FID of x (after the 40-byte parent FID)
+	// and keep the entry itself valid.
+	im.Patch(n, feAD+40+fidMin+1, []byte{'y'})
+	im.Retag(n, 0)
+	s := mustSpace(t, im, im.Size())
+	_, err := dirAt(t, s, lay, "e")
+	if ce := wantCorrupt(t, err); ce.Offset != int64(n)*sectorSize {
+		t.Errorf("Offset %d, want the ICB block at %d", ce.Offset, int64(n)*sectorSize)
+	}
+}
+
+func TestReadDirectory_ImageEndBoundsData(t *testing.T) {
+	// The reader holds the whole image, but the declared size ends before
+	// the root directory data: the data is past the end of the image.
+	im, lay, _ := smallDir(t, "a")
+	end := lay.Entries["."].DataSectors[0]
+	if lay.Entries["."].Sector >= end || uint64(lay.FSDBlock)+uint64(lay.PartitionStart) >= end {
+		t.Fatalf("root data at sector %d precedes the descriptors", end)
+	}
+	s := mustSpace(t, im, int64(end)*sectorSize)
+	_, err := s.readDirectory(rootEntry(t, s))
 	wantCorrupt(t, err)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("error %v, want io.ErrUnexpectedEOF", err)
+	}
 }
 
 func TestReadDirectory_FSDIdentifierNotDecoded(t *testing.T) {
@@ -955,13 +1023,15 @@ func TestReadDirectory_FSDIdentifierNotDecoded(t *testing.T) {
 	}
 }
 
-func TestReadDirectory_RecordedWinsOverGenerated(t *testing.T) {
-	// a's generated name "�_#XXXX" is the recorded name of b, whose
-	// unpaired surrogate decodes to U+FFFD; the recorded name wins (UDF
-	// 2.50 4.2.2.1).
+func TestReadDirectory_ListedNameOwnsItsKey(t *testing.T) {
+	// a's generated name "�_#XXXX" is also the decoded identifier of
+	// b, whose unpaired surrogate decodes to U+FFFD. That decoded form is
+	// not a name on the medium (UDF 2.50 4.2.2.1): the listed name of a
+	// opens a, and b stays reachable by its own listed name.
 	made := "�_#" + nameCRC([]uint16{0xFFFD, '/'})
+	units := append([]uint16{0xD800}, utf16.Encode([]rune(made[len("�"):]))...)
 	b := []byte{16}
-	for _, u := range append([]uint16{0xD800}, utf16.Encode([]rune(made[len("�"):]))...) {
+	for _, u := range units {
 		b = append(b, byte(u>>8), byte(u))
 	}
 	im, lay := buildImage(t, udftest.Spec{Root: udftest.Dir{Children: []udftest.Node{
@@ -976,9 +1046,14 @@ func TestReadDirectory_RecordedWinsOverGenerated(t *testing.T) {
 	if d.entries[0].name != made {
 		t.Fatalf("a is listed as %q, want %q", d.entries[0].name, made)
 	}
-	got, ok := d.lookup(made)
-	if want := lay.Entries[string(b)]; !ok || got.icb.Location.Block != want.Block {
-		t.Errorf("lookup(%q) = %+v, %v; want b at block %d", made, got.icb.Location, ok, want.Block)
+	for _, c := range d.entries {
+		got, ok := d.lookup(c.name)
+		if !ok || got.icb != c.icb {
+			t.Errorf("lookup of the listed name %q = %+v, %v; want %+v", c.name, got.icb.Location, ok, c.icb.Location)
+		}
+	}
+	if got, _ := d.lookup(made); got.icb.Location.Block != lay.Entries[string([]byte{16, 0xFF, 0xFD, 0, '/'})].Block {
+		t.Errorf("lookup(%q) does not open a", made)
 	}
 }
 
