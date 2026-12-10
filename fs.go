@@ -39,7 +39,7 @@ type FS struct {
 	sp   *space
 	root *entry
 	info VolumeInfo
-	data io.ReaderAt // the image up to the end of its last whole sector
+	icb  desc.LBAddr // Root Directory ICB of the File Set Descriptor (ECMA-167 4/14.1.15)
 }
 
 // Open reads the volume structure of the image r of size bytes and the
@@ -83,8 +83,7 @@ func Open(r io.ReaderAt, size int64) (*FS, error) {
 		}
 	}
 	return &FS{
-		rd: rd, vol: vol, sp: sp, root: root, info: volumeInfo(vol),
-		data: io.NewSectionReader(r, 0, offsetOf(rd.sectors)),
+		rd: rd, vol: vol, sp: sp, root: root, info: volumeInfo(vol), icb: fsd.Root.Location,
 	}, nil
 }
 
@@ -139,27 +138,31 @@ func (f *FS) Lstat(name string) (fs.FileInfo, error) {
 }
 
 // ReadDir lists the named directory sorted by name (the fs.ReadDirFS
-// contract). Its entries describe the files themselves: a symbolic link is
-// listed as a link (fs.ModeSymlink).
+// contract), following symbolic links in name. Its entries describe the
+// files themselves: a symbolic link is listed as a link (fs.ModeSymlink).
+// When an entry cannot be read, the entries read before it are returned
+// with the error.
 func (f *FS) ReadDir(name string) ([]fs.DirEntry, error) {
 	fi, err := f.resolve("readdir", name, true)
 	if err != nil {
 		return nil, err
 	}
-	d, err := f.directory(fi.e)
+	d, err := f.directory(fi)
 	if err != nil {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
 	}
-	ents, err := f.dirEntries(d.entries)
-	if err != nil {
-		return nil, &fs.PathError{Op: "readdir", Path: name, Err: err}
-	}
+	ents, err := f.dirEntries(d.entries, fi.icb)
 	slices.SortFunc(ents, func(a, b fs.DirEntry) int { return cmp.Compare(a.Name(), b.Name()) })
+	if err != nil {
+		return ents, &fs.PathError{Op: "readdir", Path: name, Err: err}
+	}
 	return ents, nil
 }
 
-// ReadFile reads the whole named file, following symbolic links. It reads
-// all of a file of any size; File.ReadAt reads parts of it.
+// ReadFile reads the whole named file, following symbolic links. It
+// allocates the Information Length the entry records (ECMA-167 4/14.9.10),
+// whatever it is (design 7, decision 10): for a large stream, or an image
+// that is not trusted, File.ReadAt reads parts of it instead.
 func (f *FS) ReadFile(name string) ([]byte, error) {
 	fi, err := f.resolve("readfile", name, true)
 	if err != nil {
@@ -172,7 +175,7 @@ func (f *FS) ReadFile(name string) ([]byte, error) {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: errTooLarge}
 	}
 	b := make([]byte, fi.e.size)
-	if n, err := fi.e.readAt(f.data, b, 0); err != nil && (n < len(b) || !errors.Is(err, io.EOF)) {
+	if n, err := fi.e.readAt(f.rd.data, b, 0); err != nil && (n < len(b) || !errors.Is(err, io.EOF)) {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: err}
 	}
 	return b, nil
@@ -228,6 +231,10 @@ func (f *FS) resolve(op, name string, follow bool) (fileInfo, error) {
 }
 
 // walk resolves the valid path name iteratively (design 9: no recursion).
+// Every directory it looks a name up in is checked by readDir, and a
+// directory that is already on the path is a cycle, a *CorruptError
+// (ECMA-167 4/8.6: a directory has one parent), so that a hierarchy whose
+// parent FIDs are missing still cannot lead a walk in circles.
 // The directories from the root to the current one are kept on a stack,
 // so the component ".." of a link (Component Type 3, ECMA-167 4/14.16.1.1)
 // returns to the directory the walk came from; a link's components replace
@@ -238,10 +245,12 @@ func (f *FS) resolve(op, name string, follow bool) (fileInfo, error) {
 func (f *FS) walk(name string, follow bool) (fileInfo, error) {
 	type frame struct {
 		e      *entry
+		icb    desc.LBAddr // ICB the entry was reached by (ECMA-167 4/14.4.5)
 		hidden bool
 	}
-	stack := []frame{{e: f.root}}
-	var todo []string // elements still to resolve, the next one last
+	stack := []frame{{e: f.root, icb: f.icb}}
+	parentOf := func(i int) desc.LBAddr { return stack[max(i-1, 0)].icb } // the root is its own parent (4/8.6)
+	var todo []string                                                     // elements still to resolve, the next one last
 	if name != "." {
 		todo = strings.Split(name, "/")
 		slices.Reverse(todo)
@@ -254,21 +263,21 @@ func (f *FS) walk(name string, follow bool) (fileInfo, error) {
 		if elems > maxPathComponents {
 			return fileInfo{}, &udferr.CorruptError{Structure: "pathname", Section: "ECMA-167 4/8.7", Offset: -1, Reason: "limit"}
 		}
-		switch c {
-		case ".":
+		top := len(stack) - 1
+		if c == "." {
 			continue
-		case "..":
-			if len(stack) == 1 {
+		}
+		if stack[top].e.fileType != fileTypeDirectory {
+			return fileInfo{}, fs.ErrNotExist // a file in the middle of the path, also before ".."
+		}
+		if c == ".." {
+			if top == 0 {
 				return fileInfo{}, fs.ErrNotExist // a link leads above the root
 			}
-			stack = stack[:len(stack)-1]
+			stack = stack[:top]
 			continue
 		}
-		dir := stack[len(stack)-1].e
-		if dir.fileType != fileTypeDirectory {
-			return fileInfo{}, fs.ErrNotExist
-		}
-		d, err := f.sp.readDirectory(dir)
+		d, err := f.readDir(stack[top].e, stack[top].icb, parentOf(top))
 		if err != nil {
 			return fileInfo{}, err
 		}
@@ -299,10 +308,23 @@ func (f *FS) walk(name string, follow bool) (fileInfo, error) {
 			}
 			continue
 		}
-		stack = append(stack, frame{e, de.hidden})
+		if e.fileType == fileTypeDirectory {
+			for _, fr := range stack {
+				if fr.icb == de.icb.Location {
+					return fileInfo{}, &udferr.CorruptError{
+						Structure: "directory", Section: "ECMA-167 4/8.6", Offset: f.sp.blockOffset(e.addr),
+						Reason: strconv.Quote(c) + " names a directory on its own path (a directory has one parent)",
+					}
+				}
+			}
+		}
+		stack = append(stack, frame{e, de.icb.Location, de.hidden})
 	}
-	top := stack[len(stack)-1]
-	return fileInfo{name: path.Base(name), e: top.e, hidden: top.hidden}, nil
+	top := len(stack) - 1
+	return fileInfo{
+		name: path.Base(name), e: stack[top].e, hidden: stack[top].hidden,
+		icb: stack[top].icb, parent: parentOf(top),
+	}, nil
 }
 
 // child reads the entry a directory entry names (ECMA-167 4/14.4.5). Its
@@ -324,25 +346,67 @@ func (f *FS) child(de dirent) (*entry, error) {
 	return e, nil
 }
 
-// directory parses the directory of e, or fails with errNotDir when e is
-// not one.
-func (f *FS) directory(e *entry) (*directory, error) {
-	if e.fileType != fileTypeDirectory {
+// directory parses the directory fi describes, checked by readDir, or
+// fails with errNotDir when it is no directory.
+func (f *FS) directory(fi fileInfo) (*directory, error) {
+	if fi.e.fileType != fileTypeDirectory {
 		return nil, errNotDir
 	}
-	return f.sp.readDirectory(e)
+	return f.readDir(fi.e, fi.icb, fi.parent)
 }
 
-// dirEntries reads the entries des name and returns them as directory
-// entries in the same order.
-func (f *FS) dirEntries(des []dirent) ([]fs.DirEntry, error) {
+// readDir parses the directory e, reached by the ICB icb from the
+// directory with ICB parent (the root from itself), and checks the
+// hierarchy (design 6.5): a directory has one parent and the parent of
+// the root is the root (ECMA-167 4/8.6), so a parent FID (4/14.4.3) must
+// name parent. A directory with no parent FID is not checked, and neither
+// is one whose parent FID names the directory itself, which says nothing
+// about its parent: winiso records that in every directory (design 3.3
+// and 6.3). A FID with the Directory bit naming the directory itself is a hard
+// link to it (UDF 2.50 2.3.6.8). Either is a *CorruptError. With the check
+// of two FIDs naming one directory (readDirectory) and of a directory on
+// its own path (walk), a corrupt hierarchy cannot make a walk revisit a
+// directory.
+func (f *FS) readDir(e *entry, icb, parent desc.LBAddr) (*directory, error) {
+	d, err := f.sp.readDirectory(e)
+	if err != nil {
+		return nil, err
+	}
+	off := f.sp.blockOffset(e.addr)
+	if d.hasParent && d.parent != parent && d.parent != icb {
+		return nil, &udferr.CorruptError{
+			Structure: "File Identifier Descriptor", Section: "ECMA-167 4/8.6", Offset: off,
+			Reason: "the parent FID names the ICB at " + blockName(d.parent) +
+				", the directory was reached from the one at " + blockName(parent),
+		}
+	}
+	for _, c := range d.entries {
+		if c.isDir && c.icb.Location == icb {
+			return nil, &udferr.CorruptError{
+				Structure: "File Identifier Descriptor", Section: "UDF 2.50 2.3.6.8", Offset: off,
+				Reason: "the directory lists itself as " + strconv.Quote(c.name) + ": a hard link to a directory",
+			}
+		}
+	}
+	return d, nil
+}
+
+// blockName names logical block at for an error.
+func blockName(at desc.LBAddr) string {
+	return "block " + strconv.FormatUint(uint64(at.Block), 10) + " of partition " + strconv.Itoa(int(at.Partition))
+}
+
+// dirEntries reads the entries des of the directory with ICB dir name and
+// returns them as directory entries in the same order; on an error, those
+// read before it with the error.
+func (f *FS) dirEntries(des []dirent, dir desc.LBAddr) ([]fs.DirEntry, error) {
 	out := make([]fs.DirEntry, 0, len(des))
 	for _, de := range des {
 		e, err := f.child(de)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
-		out = append(out, dirEntry{fileInfo{name: de.name, e: e, hidden: de.hidden}})
+		out = append(out, dirEntry{fileInfo{name: de.name, e: e, hidden: de.hidden, icb: de.icb.Location, parent: dir}})
 	}
 	return out, nil
 }
@@ -393,7 +457,7 @@ func (f *FS) linkTarget(e *entry) (pathname, error) {
 		return pathname{}, &udferr.CorruptError{Structure: "pathname", Section: "ECMA-167 4/8.7", Offset: off, Reason: "limit"}
 	}
 	b := make([]byte, e.size)
-	if _, err := e.readAt(f.data, b, 0); err != nil {
+	if _, err := e.readAt(f.rd.data, b, 0); err != nil {
 		return pathname{}, err
 	}
 	pcs, err := desc.ParsePathname(b)

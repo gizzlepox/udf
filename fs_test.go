@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/gizzlepox/udf/internal/desc"
 	"github.com/gizzlepox/udf/internal/skel"
 	"github.com/gizzlepox/udf/internal/skelgen"
 	"github.com/gizzlepox/udf/internal/udftest"
@@ -1000,5 +1001,215 @@ func TestFS_ShortReaderRead(t *testing.T) {
 	wantPathError(t, err, "read", "f", io.ErrUnexpectedEOF)
 	if !errors.Is(err, ErrCorrupt) {
 		t.Errorf("%v does not match ErrCorrupt", err)
+	}
+}
+
+// Byte positions in a File Identifier Descriptor (ECMA-167 figure 4/12):
+// File Characteristics and the Logical Block Number of the ICB long_ad.
+const (
+	fidChars    = 18
+	fidICBBlock = 20 + 4
+)
+
+// patchFID sets the File Characteristics of the FID at byte off of the
+// data of directory dir in lay to chars (unless chars is negative) and its
+// ICB to the block of the entry target (unless target is ""), and
+// recomputes its tag.
+func patchFID(im *udftest.Image, lay *udftest.Layout, dir string, off, chars int, target string) {
+	n := lay.Entries[dir].DataSectors[0]
+	if chars >= 0 {
+		im.Patch(n, off+fidChars, []byte{byte(chars)})
+	}
+	if target != "" {
+		im.Patch(n, off+fidICBBlock, u32(lay.Entries[target].Block))
+	}
+	im.Retag(n, off)
+}
+
+// walkAll walks fsys with fs.WalkDir and returns the error, failing the
+// test if the walk visits more than limit entries.
+func walkAll(t *testing.T, fsys fs.FS, limit int) error {
+	t.Helper()
+	visits := 0
+	return fs.WalkDir(fsys, ".", func(_ string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		visits++
+		if visits > limit {
+			t.Fatalf("the walk visits more than %d entries", limit)
+		}
+		return nil
+	})
+}
+
+// wantSection fails the test unless err is a *CorruptError at section.
+func wantSection(t *testing.T, err error, section string) {
+	t.Helper()
+	if ce := wantCorrupt(t, err); ce.Section != section {
+		t.Errorf("Section %q (%v), want %q", ce.Section, err, section)
+	}
+}
+
+func TestFS_DirectoryCycles(t *testing.T) {
+	// A directory has one parent (ECMA-167 4/8.6) and no hard links (UDF
+	// 2.50 2.3.6.8). Each case must end a walk promptly with ErrCorrupt.
+	t.Run("root-self", func(t *testing.T) {
+		_, im, lay := rootOf(t, udftest.Dir{Name: "a"}, udftest.File{Name: "f"})
+		patchFID(im, lay, ".", rootFIDOffset([]string{"a"}, 0), -1, ".")
+		fsys := mustOpen(t, im, im.Size())
+		wantSection(t, walkAll(t, fsys, 10), "UDF 2.50 2.3.6.8")
+		_, err := fsys.Stat("f")
+		wantPathError(t, err, "stat", "f", ErrCorrupt)
+	})
+	t.Run("siblings", func(t *testing.T) {
+		_, im, lay := rootOf(t, udftest.Dir{Name: "a"}, udftest.Dir{Name: "b"})
+		patchFID(im, lay, ".", rootFIDOffset([]string{"a", "b"}, 1), -1, "a")
+		fsys := mustOpen(t, im, im.Size())
+		wantSection(t, walkAll(t, fsys, 10), "UDF 2.50 2.3.6.8")
+	})
+	// root/a/x names b, whose parent FID names the root.
+	hardLink := func(t *testing.T) (*udftest.Image, *udftest.Layout) {
+		_, im, lay := rootOf(
+			t,
+			udftest.Dir{Name: "a", Children: []udftest.Node{udftest.Dir{Name: "x"}}},
+			udftest.Dir{Name: "b", Children: []udftest.Node{udftest.File{Name: "f", Data: []byte("f")}}},
+		)
+		patchFID(im, lay, "a", rootFIDOffset([]string{"x"}, 0), -1, "b")
+		return im, lay
+	}
+	t.Run("parent", func(t *testing.T) {
+		im, _ := hardLink(t)
+		fsys := mustOpen(t, im, im.Size())
+		wantSection(t, walkAll(t, fsys, 10), "ECMA-167 4/8.6")
+		_, err := fsys.ReadDir("a/x")
+		wantPathError(t, err, "readdir", "a/x", ErrCorrupt)
+		_, err = fsys.Stat("a/x/f")
+		wantPathError(t, err, "stat", "a/x/f", ErrCorrupt)
+		f := mustOpenFile(t, fsys, "a/x")
+		defer f.Close()
+		_, err = f.ReadDir(-1)
+		wantPathError(t, err, "readdir", "a/x", ErrCorrupt)
+		if _, err := fsys.ReadDir("b"); err != nil {
+			t.Errorf("ReadDir(b) = %v", err)
+		}
+	})
+	t.Run("no-parent-FID", func(t *testing.T) {
+		// Without a parent FID (its Deleted bit set) the parent is not
+		// checked (design 6.3), so the hard link reads.
+		im, lay := hardLink(t)
+		patchFID(im, lay, "b", 0, int(desc.FIDParent|desc.FIDDeleted|desc.FIDDirectory), "")
+		fsys := mustOpen(t, im, im.Size())
+		if got := fsRead(t, fsys, "a/x/f"); got != "f" {
+			t.Errorf("a/x/f holds %q", got)
+		}
+	})
+	t.Run("self-parent", func(t *testing.T) {
+		// A parent FID naming the directory itself (as winiso records it)
+		// says nothing about the parent and is not checked (design 6.3).
+		im, lay := hardLink(t)
+		patchFID(im, lay, "b", 0, -1, "b")
+		fsys := mustOpen(t, im, im.Size())
+		if got := fsRead(t, fsys, "a/x/f"); got != "f" {
+			t.Errorf("a/x/f holds %q", got)
+		}
+	})
+	t.Run("ancestor", func(t *testing.T) {
+		// root/a/b/c names a; a has no parent FID, so only the path itself
+		// shows the cycle: a directory twice on one path.
+		_, im, lay := rootOf(t, udftest.Dir{Name: "a", Children: []udftest.Node{
+			udftest.Dir{Name: "b", Children: []udftest.Node{udftest.Dir{Name: "c"}}},
+		}})
+		patchFID(im, lay, "a/b", rootFIDOffset([]string{"c"}, 0), -1, "a")
+		patchFID(im, lay, "a", 0, int(desc.FIDParent|desc.FIDDeleted|desc.FIDDirectory), "")
+		fsys := mustOpen(t, im, im.Size())
+		err := walkAll(t, fsys, 10)
+		wantSection(t, err, "ECMA-167 4/8.6")
+		_, err = fsys.ReadDir("a/b/c")
+		wantPathError(t, err, "readdir", "a/b/c", ErrCorrupt)
+	})
+}
+
+func TestFS_FixtureParentFIDs(t *testing.T) {
+	// Every directory of the four discs names the directory it is reached
+	// from in its parent FID.
+	for _, name := range fixtureNames {
+		fsys, _ := openFixtureFS(t, name)
+		if err := walkAll(t, fsys, 1000); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestFS_LinkRules(t *testing.T) {
+	t.Run("compression-254", func(t *testing.T) {
+		// Compression IDs 254 and 255 are those of deleted FIDs only
+		// (UDF 2.50 2.1.1, 2.3.4.2).
+		for _, id := range []byte{254, 255} {
+			_, im, lay := rootOf(t, udftest.File{Name: "xx"}, link("l", pc(5, "xx")))
+			patchRetag(im, lay.Entries["l"].Sector, feAD+4, []byte{id})
+			fsys := mustOpen(t, im, im.Size())
+			_, err := fsys.ReadLink("l")
+			wantPathError(t, err, "readlink", "l", ErrCorrupt)
+			wantSection(t, err, "UDF 2.50 2.1.1")
+			_, err = fsys.Open("l")
+			wantSection(t, err, "UDF 2.50 2.1.1")
+		}
+	})
+	t.Run("elements", func(t *testing.T) {
+		// 400 "." components and the link itself: every hop adds 401
+		// elements, so the 4096 elements of a lookup (design 9) run out
+		// at hop 11, before the 40 hops do.
+		comps := make([]udftest.PathComponent, 0, 401)
+		for range 400 {
+			comps = append(comps, pc(4, ""))
+		}
+		fsys, _, _ := rootOf(t, link("dots", append(comps, pc(5, "dots"))...))
+		_, err := fsys.Stat("dots")
+		wantPathError(t, err, "stat", "dots", ErrCorrupt)
+		ce := wantCorrupt(t, err)
+		if ce.Structure != "pathname" || ce.Section != "ECMA-167 4/8.7" || ce.Reason != "limit" {
+			t.Errorf("%v, want a pathname limit at ECMA-167 4/8.7", err)
+		}
+	})
+	t.Run("data", func(t *testing.T) {
+		// A link whose pathname is longer than any lookup can resolve.
+		fsys, _, _ := rootOf(t, udftest.File{
+			Name: "big", FileType: 12, Size: maxPathname + 1,
+			Sparse: []udftest.Range{{Off: 0, Len: maxPathname + 1}},
+		})
+		_, err := fsys.ReadLink("big")
+		wantPathError(t, err, "readlink", "big", ErrCorrupt)
+		ce := wantCorrupt(t, err)
+		if ce.Structure != "pathname" || ce.Section != "ECMA-167 4/8.7" || ce.Reason != "limit" {
+			t.Errorf("%v, want a pathname limit at ECMA-167 4/8.7", err)
+		}
+	})
+	t.Run("parent-of-file", func(t *testing.T) {
+		// "f/.." where f is a file does not resolve (POSIX: ENOTDIR).
+		fsys, _, _ := rootOf(t, udftest.File{Name: "f"}, link("l", pc(5, "f"), pc(3, "")))
+		_, err := fsys.Stat("l")
+		wantPathError(t, err, "stat", "l", fs.ErrNotExist)
+	})
+}
+
+func TestFS_ReadDirPartial(t *testing.T) {
+	// The second entry fails the Directory bit check (ECMA-167 4/14.4.3):
+	// ReadDir returns the first one with the error.
+	names := []string{"a", "b", "c"}
+	_, im, lay := rootOf(t, udftest.File{Name: "a"}, udftest.File{Name: "b"}, udftest.File{Name: "c"})
+	patchFID(im, lay, ".", rootFIDOffset(names, 1), int(desc.FIDDirectory), "")
+	fsys := mustOpen(t, im, im.Size())
+	ents, err := fsys.ReadDir(".")
+	wantPathError(t, err, "readdir", ".", ErrCorrupt)
+	if len(ents) != 1 || ents[0].Name() != "a" {
+		t.Errorf("FS.ReadDir returns %v with the error, want [a]", ents)
+	}
+	d := mustOpenFile(t, fsys, ".")
+	defer d.Close()
+	ents, err = d.ReadDir(-1)
+	wantPathError(t, err, "readdir", ".", ErrCorrupt)
+	if len(ents) != 1 || ents[0].Name() != "a" {
+		t.Errorf("File.ReadDir returns %v with the error, want [a]", ents)
 	}
 }

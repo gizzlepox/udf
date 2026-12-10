@@ -64,7 +64,7 @@ func (f *File) Read(p []byte) (int, error) {
 	if err := f.check("read", true); err != nil {
 		return 0, err
 	}
-	n, err := f.e.readAt(f.fsys.data, p, f.off)
+	n, err := f.e.readAt(f.fsys.rd.data, p, f.off)
 	f.off += int64(n)
 	if err == io.EOF { //nolint:errorlint // readAt returns io.EOF itself, never wrapped
 		if n > 0 {
@@ -87,7 +87,7 @@ func (f *File) ReadAt(p []byte, off int64) (int, error) {
 	if err := f.check("read", true); err != nil {
 		return 0, err
 	}
-	n, err := f.e.readAt(f.fsys.data, p, off)
+	n, err := f.e.readAt(f.fsys.rd.data, p, off)
 	if err != nil && err != io.EOF { //nolint:errorlint // readAt returns io.EOF itself, never wrapped
 		return n, f.pathError("read", err)
 	}
@@ -132,7 +132,7 @@ func (f *File) WriteTo(w io.Writer) (int64, error) {
 	buf := make([]byte, min(f.e.size-f.off, writeToBuffer))
 	var total int64
 	for {
-		n, err := f.e.readAt(f.fsys.data, buf, f.off)
+		n, err := f.e.readAt(f.fsys.rd.data, buf, f.off)
 		if n > 0 {
 			m, werr := w.Write(buf[:n])
 			f.off += int64(m)
@@ -158,14 +158,15 @@ func (f *File) WriteTo(w io.Writer) (int64, error) {
 // and deleted ones (4/14.4.3). With n > 0 it returns at most n entries and
 // io.EOF once none remain; with n <= 0 all remaining entries and a nil
 // error. Entries describe the files themselves: a symbolic link is listed
-// as a link. On a file other than a directory it fails with an error
-// matching fs.ErrInvalid.
+// as a link. When an entry cannot be read, the entries read before it are
+// returned with the error. On a file other than a directory it fails with
+// an error matching fs.ErrInvalid.
 func (f *File) ReadDir(n int) ([]fs.DirEntry, error) {
 	if err := f.check("readdir", false); err != nil {
 		return nil, err
 	}
 	if f.dir == nil {
-		d, err := f.fsys.directory(f.e)
+		d, err := f.fsys.directory(f.fi)
 		if err != nil {
 			return nil, f.pathError("readdir", err)
 		}
@@ -178,11 +179,11 @@ func (f *File) ReadDir(n int) ([]fs.DirEntry, error) {
 	if n > 0 && n < len(rest) {
 		rest = rest[:n]
 	}
-	ents, err := f.fsys.dirEntries(rest)
+	ents, err := f.fsys.dirEntries(rest, f.fi.icb)
+	f.dirPos += len(ents)
 	if err != nil {
-		return nil, f.pathError("readdir", err)
+		return ents, f.pathError("readdir", err)
 	}
-	f.dirPos += len(rest)
 	return ents, nil
 }
 

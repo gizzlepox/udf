@@ -17,9 +17,12 @@ const sectorSize = 2048
 
 // reader reads whole logical sectors of an image. sectors counts the
 // complete sectors in size bytes; a partial trailing sector is not part of
-// the volume space.
+// the volume space. data is the image up to the end of its last whole
+// sector, the reader of file and directory data (a read past it ends
+// early, which entry.readAt reports as a truncated image).
 type reader struct {
 	r       io.ReaderAt
+	data    io.ReaderAt
 	size    int64
 	sectors uint64
 }
@@ -29,7 +32,8 @@ func newReader(r io.ReaderAt, size int64) (*reader, error) {
 	if size < 0 {
 		return nil, errors.New("udf: negative image size " + strconv.FormatInt(size, 10))
 	}
-	return &reader{r: r, size: size, sectors: uint64(size) / sectorSize}, nil
+	sectors := uint64(size) / sectorSize
+	return &reader{r: r, data: io.NewSectionReader(r, 0, offsetOf(sectors)), size: size, sectors: sectors}, nil
 }
 
 // readSectors reads count sectors from sector n into a new slice. A read

@@ -77,11 +77,13 @@ type EntryInfo struct {
 }
 
 // fileInfo is the fs.FileInfo of a file: its entry, the name it was
-// reached by, and the Existence bit of its FID.
+// reached by, the Existence bit of its FID, and the ICBs the hierarchy
+// checks of readDir need.
 type fileInfo struct {
-	name   string
-	e      *entry
-	hidden bool
+	name        string
+	e           *entry
+	hidden      bool
+	icb, parent desc.LBAddr // ICB of the file and of the directory it was reached from (ECMA-167 4/8.6)
 }
 
 // Name returns the last element of the path the file was reached by, or

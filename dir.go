@@ -24,8 +24,10 @@ type dirent struct {
 
 // directory is a parsed directory (ECMA-167 4/8.6).
 type directory struct {
-	entries []dirent       // FID order, deleted and parent FIDs removed
-	byName  map[string]int // listed names, then decoded identifiers of translated entries where free
+	entries   []dirent       // FID order, deleted and parent FIDs removed
+	byName    map[string]int // listed names, then decoded identifiers of translated entries where free
+	parent    desc.LBAddr    // ICB of the first live parent FID (4/14.4.3), when hasParent
+	hasParent bool
 }
 
 // lookup returns the entry listed as name; failing that, the translated
@@ -198,7 +200,11 @@ func (s *space) readFSDBlock(at desc.LBAddr) (fsd desc.FSD, end bool, err error)
 // is a *CorruptError (UDF 2.50 2.1.1). Hidden FIDs are listed (UDF 2.50
 // 3.3.1.1.2). Names are OSTA CS0 (UDF 2.50 2.1.1) decoded to UTF-8 and
 // translated when they are not valid io/fs names (cs0.FileName, UDF 2.50
-// 4.2.2.1.5). Two live entries with the same final name are a
+// 4.2.2.1.5). Two live FIDs with the Directory bit naming the same ICB
+// are a hard link to a directory, a *CorruptError (UDF 2.50 2.3.6.8). The
+// ICB of the first parent FID that is not deleted is kept, for the
+// caller to check against the directory it came from (ECMA-167 4/8.6).
+// Two live entries with the same final name are a
 // *CorruptError when their identifiers decode to the same Unicode name (UDF
 // 2.50 2.3.4.6), else an *UnsupportedError: a recorded name equal to the
 // name the translation made for another identifier is valid on the medium
@@ -218,13 +224,13 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 		}
 	}
 	data := make([]byte, e.size)
-	img := io.NewSectionReader(s.vol.rd.r, 0, offsetOf(s.vol.rd.sectors))
-	if n, err := e.readAt(img, data, 0); err != nil && (n < len(data) || !errors.Is(err, io.EOF)) {
+	if n, err := e.readAt(s.vol.rd.data, data, 0); err != nil && (n < len(data) || !errors.Is(err, io.EOF)) {
 		return nil, err
 	}
 	d := &directory{byName: map[string]int{}}
-	var recorded []string  // decoded identifiers of translated entries, by entry
-	var idUnits [][]uint16 // identifier units, by entry
+	var recorded []string             // decoded identifiers of translated entries, by entry
+	var idUnits [][]uint16            // identifier units, by entry
+	subdirs := map[desc.LBAddr]bool{} // ICBs of the live FIDs with the Directory bit
 	fids := 0
 	// Mirror repair of the FID at byte rep.at: the blocks from the one
 	// holding it up to byte rep.next were read again through the Metadata
@@ -296,11 +302,21 @@ func (s *space) readDirectory(e *entry) (*directory, error) {
 			}
 		}
 		o += f.Size
+		if f.Characteristics&(desc.FIDParent|desc.FIDDeleted) == desc.FIDParent && !d.hasParent {
+			d.parent, d.hasParent = f.ICB.Location, true
+		}
 		if f.Characteristics&(desc.FIDParent|desc.FIDDeleted) != 0 {
 			continue
 		}
 		bad := func(section, reason string) error {
 			return &udferr.CorruptError{Structure: "File Identifier Descriptor", Section: section, Offset: at, Reason: reason}
+		}
+		if f.Characteristics&desc.FIDDirectory != 0 {
+			if subdirs[f.ICB.Location] {
+				return nil, bad("UDF 2.50 2.3.6.8", "a second FID with the Directory bit names the ICB at block "+
+					strconv.FormatUint(uint64(f.ICB.Location.Block), 10)+": a hard link to a directory")
+			}
+			subdirs[f.ICB.Location] = true
 		}
 		_, id, err := cs0.Units(f.Identifier)
 		if err != nil {
