@@ -12,6 +12,21 @@ The standards the code follows are listed in
 
 Module path: `github.com/gizzlepox/udf`. Standard library only.
 
+## Development
+
+Make targets:
+
+- `make fmt` and `make fmt-check`: format with gofumpt, or fail when files differ.
+- `make vet`: `go vet ./...`.
+- `make lint`: golangci-lint with `.golangci.yml`.
+- `make test`: all tests with the race detector.
+- `make test-real IMAGES=...`: tests against real disc images (env gated).
+- `make fuzz [FUZZTIME=30s]`: every fuzz target of every package.
+- `make bench`: benchmarks.
+- `make vuln`: govulncheck (needs network).
+- `make fixtures IMAGES=...`: regenerate skeleton fixtures into `testdata`.
+- `make check`: fmt-check, vet, lint, test and vuln.
+
 ## License
 
 GPL-3.0, see [LICENSE](LICENSE).
