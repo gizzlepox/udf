@@ -52,7 +52,9 @@
 //
 // UDF revisions 1.02, 1.50, 2.00, 2.01, 2.50 and 2.60 are accepted, with the
 // restrictions of the design: partitions of Type 1 (physical) and the UDF
-// Metadata Partition are supported, virtual and sparable partitions are not.
+// Metadata Partition are supported; virtual and sparable partitions are not.
+// Real-time file data is unsupported unless [ReadRealTimeFiles] is passed to
+// [Open].
 //
 // # Errors
 //

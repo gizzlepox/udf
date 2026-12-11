@@ -68,7 +68,11 @@ func (e *entry) blockAt(off int64) (block uint32, ok bool) {
 // design 6.2); other reader errors are returned wrapped and do not match
 // ErrCorrupt.
 func (e *entry) readAt(r io.ReaderAt, p []byte, off int64) (int, error) {
-	if e.fileType == fileTypeRealTime {
+	return e.readAtWithOption(r, p, off, false)
+}
+
+func (e *entry) readAtWithOption(r io.ReaderAt, p []byte, off int64, readRealTime bool) (int, error) {
+	if e.fileType == fileTypeRealTime && !readRealTime {
 		return 0, &UnsupportedError{Feature: "real-time file data", Section: "UDF 2.50 2.3.5.2.1"}
 	}
 	if off < 0 {

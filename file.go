@@ -59,12 +59,13 @@ func (f *File) Stat() (fs.FileInfo, error) {
 // Read reads up to len(p) bytes from the offset and advances it. At the
 // end of the data it returns 0, io.EOF. Reading a directory fails with an
 // error matching fs.ErrInvalid; reading a real-time file (file type 249)
-// with an *UnsupportedError (UDF 2.50 2.3.5.2.1).
+// with an *UnsupportedError (UDF 2.50 2.3.5.2.1) unless [ReadRealTimeFiles]
+// was passed to [Open].
 func (f *File) Read(p []byte) (int, error) {
 	if err := f.check("read", true); err != nil {
 		return 0, err
 	}
-	n, err := f.e.readAt(f.fsys.rd.data, p, f.off)
+	n, err := f.e.readAtWithOption(f.fsys.rd.data, p, f.off, f.fsys.readRealTime)
 	f.off += int64(n)
 	if err == io.EOF { //nolint:errorlint // readAt returns io.EOF itself, never wrapped
 		if n > 0 {
@@ -87,7 +88,7 @@ func (f *File) ReadAt(p []byte, off int64) (int, error) {
 	if err := f.check("read", true); err != nil {
 		return 0, err
 	}
-	n, err := f.e.readAt(f.fsys.rd.data, p, off)
+	n, err := f.e.readAtWithOption(f.fsys.rd.data, p, off, f.fsys.readRealTime)
 	if err != nil && err != io.EOF { //nolint:errorlint // readAt returns io.EOF itself, never wrapped
 		return n, f.pathError("read", err)
 	}
@@ -132,7 +133,7 @@ func (f *File) WriteTo(w io.Writer) (int64, error) {
 	buf := make([]byte, min(f.e.size-f.off, writeToBuffer))
 	var total int64
 	for {
-		n, err := f.e.readAt(f.fsys.rd.data, buf, f.off)
+		n, err := f.e.readAtWithOption(f.fsys.rd.data, buf, f.off, f.fsys.readRealTime)
 		if n > 0 {
 			m, werr := w.Write(buf[:n])
 			f.off += int64(m)

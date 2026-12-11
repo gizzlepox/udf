@@ -796,6 +796,18 @@ func TestFS_RealTimeFile(t *testing.T) {
 	wantUnsupported(t, err, "real-time file data")
 }
 
+func TestFS_RealTimeOptIn(t *testing.T) {
+	_, im, _ := rootOf(t, udftest.File{Name: "rt", FileType: 249, Data: []byte("real time")})
+	fsys, err := Open(im, im.Size(), ReadRealTimeFiles())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fsys.ReadFile("rt")
+	if err != nil || string(got) != "real time" {
+		t.Fatalf("ReadFile = %q, %v", got, err)
+	}
+}
+
 func TestFS_DeviceAndFIFOModes(t *testing.T) {
 	fsys, _, _ := rootOf(
 		t,

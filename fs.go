@@ -45,9 +45,10 @@ type FS struct {
 	// Caches (design 10.3), keyed by the ICB a FID names: parsed
 	// directories and entries, immutable once added. parents is the
 	// directory parent map of checkDir (design 6.5).
-	dirs    *lru[icbKey, *directory]
-	entries *lru[icbKey, *entry]
-	parents *lru[icbKey, desc.LBAddr]
+	dirs         *lru[icbKey, *directory]
+	entries      *lru[icbKey, *entry]
+	parents      *lru[icbKey, desc.LBAddr]
+	readRealTime bool
 }
 
 // icbKey is the cache key of an ICB address: the partition reference
@@ -57,6 +58,16 @@ type icbKey uint64
 
 // keyOf returns the cache key of at.
 func keyOf(at desc.LBAddr) icbKey { return icbKey(at.Partition)<<32 | icbKey(at.Block) }
+
+// Option configures Open. Options are applied before reading the volume.
+type Option func(*openOptions)
+
+type openOptions struct{ readRealTime bool }
+
+// ReadRealTimeFiles permits reading file type 249 data from a raw image.
+// By default, reading these UDF real-time files is unsupported because the
+// standard requires special drive commands to access them.
+func ReadRealTimeFiles() Option { return func(o *openOptions) { o.readRealTime = true } }
 
 // Open reads the volume structure of the image r of size bytes and the
 // File Set Descriptor of its default file set (design 10.2): the Volume
@@ -70,8 +81,15 @@ func keyOf(at desc.LBAddr) icbKey { return icbKey(at.Partition)<<32 | icbKey(at.
 // package does not implement an *UnsupportedError. An image that ends
 // inside a partition opens as long as these structures lie inside it;
 // reads of data past its end then fail with a *CorruptError wrapping
-// io.ErrUnexpectedEOF.
-func Open(r io.ReaderAt, size int64) (*FS, error) {
+// io.ErrUnexpectedEOF. Options configure behavior such as real-time file
+// data access.
+func Open(r io.ReaderAt, size int64, options ...Option) (*FS, error) {
+	var opts openOptions
+	for _, option := range options {
+		if option != nil {
+			option(&opts)
+		}
+	}
 	rd, err := newReader(r, size)
 	if err != nil {
 		return nil, err
@@ -99,7 +117,7 @@ func Open(r io.ReaderAt, size int64) (*FS, error) {
 		}
 	}
 	return &FS{
-		rd: rd, vol: vol, sp: sp, root: root, info: volumeInfo(vol), icb: fsd.Root.Location,
+		rd: rd, vol: vol, sp: sp, root: root, info: volumeInfo(vol), icb: fsd.Root.Location, readRealTime: opts.readRealTime,
 		dirs:    newWeightedLRU[icbKey, *directory](dirCacheEntries, dirCacheBytes, directoryWeight),
 		entries: newWeightedLRU[icbKey, *entry](entryCacheEntries, entryCacheBytes, entryWeight),
 		parents: newLRU[icbKey, desc.LBAddr](dirParentEntries),
@@ -194,7 +212,7 @@ func (f *FS) ReadFile(name string) ([]byte, error) {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: errTooLarge}
 	}
 	b := make([]byte, fi.e.size)
-	if n, err := fi.e.readAt(f.rd.data, b, 0); err != nil && (n < len(b) || !errors.Is(err, io.EOF)) {
+	if n, err := fi.e.readAtWithOption(f.rd.data, b, 0, f.readRealTime); err != nil && (n < len(b) || !errors.Is(err, io.EOF)) {
 		return nil, &fs.PathError{Op: "readfile", Path: name, Err: err}
 	}
 	return b, nil
@@ -559,7 +577,7 @@ func (f *FS) linkTarget(e *entry) (pathname, error) {
 		return pathname{}, &udferr.CorruptError{Structure: "pathname", Section: "ECMA-167 4/8.7", Offset: off, Reason: "limit"}
 	}
 	b := make([]byte, e.size)
-	if _, err := e.readAt(f.rd.data, b, 0); err != nil {
+	if _, err := e.readAtWithOption(f.rd.data, b, 0, f.readRealTime); err != nil {
 		return pathname{}, err
 	}
 	pcs, err := desc.ParsePathname(b)
