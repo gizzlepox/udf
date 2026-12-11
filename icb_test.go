@@ -222,6 +222,7 @@ func TestReadEntry_Embedded(t *testing.T) {
 		// Information Length must equal L_AD (design 6.6), on either side.
 		for _, n := range []int{len(data) - 1, len(data) + 1} {
 			patchRetag(im, lay.Entries["f"].Sector, feInfoLen, u64(uint64(n)))
+			s := mustSpace(t, im, im.Size()) // the block cache holds the entry as it was
 			_, err := s.readEntry(icbOf(lay))
 			if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/14.6.8" {
 				t.Errorf("information length %d: Section %q", n, ce.Section)
@@ -614,6 +615,7 @@ func TestReadEntry_InfoLengthBeyondExtents(t *testing.T) {
 	patchRetag(im, lay.Entries["f"].Sector, feInfoLen, u64(2*sectorSize+10))
 	mustEntry(t, s, icbOf(lay))
 	patchRetag(im, lay.Entries["f"].Sector, feInfoLen, u64(2*sectorSize+11))
+	s = mustSpace(t, im, im.Size()) // the block cache holds the entry as it was
 	_, err := s.readEntry(icbOf(lay))
 	if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/14.9.10" {
 		t.Errorf("Section %q", ce.Section)

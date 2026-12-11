@@ -19,4 +19,5 @@ const (
 	blockCacheBlocks      = 1024     // block cache size, 2 MiB of 2 KiB blocks, bounded memory
 	dirCacheEntries       = 256      // parsed directory cache, bounded memory
 	entryCacheEntries     = 4096     // parsed entry cache, bounded memory
+	dirParentEntries      = 65536    // directory parent map (design 6.5), bounded memory
 )

@@ -266,6 +266,7 @@ func TestSpace_SharedAllocation(t *testing.T) {
 		t.Fatalf("FSD: %v", err)
 	}
 	damage(im, main)
+	s = mustSpace(t, im, im.Size()) // the block cache holds the FSD as it was
 	_, err := readFSD(s, 1, lay.FSDBlock)
 	ce := wantCorrupt(t, err)
 	if ce.Section != "ECMA-167 4/7.2.6" || ce.Offset != int64(main)*sectorSize {

@@ -1051,6 +1051,32 @@ func wantSection(t *testing.T, err error, section string) {
 	}
 }
 
+// wantSecondParent checks the image of hardLink whose directory b has no
+// parent FID that names its parent: whichever of root/b and root/a/x is
+// reached first reads, the other is a hard link to a directory (UDF 2.50
+// 2.3.6.8), found by the directory parent map (design 6.5).
+func wantSecondParent(t *testing.T, im *udftest.Image) {
+	t.Helper()
+	fsys := mustOpen(t, im, im.Size())
+	if got := fsRead(t, fsys, "a/x/f"); got != "f" {
+		t.Errorf("a/x/f holds %q", got)
+	}
+	_, err := fsys.ReadDir("b")
+	wantPathError(t, err, "readdir", "b", ErrCorrupt)
+	wantSection(t, err, "UDF 2.50 2.3.6.8")
+	_, err = fsys.Stat("b/f")
+	wantSection(t, err, "UDF 2.50 2.3.6.8")
+
+	fsys = mustOpen(t, im, im.Size())
+	if got := fsRead(t, fsys, "b/f"); got != "f" {
+		t.Errorf("b/f holds %q", got)
+	}
+	_, err = fsys.Stat("a/x/f")
+	wantSection(t, err, "UDF 2.50 2.3.6.8")
+	// The walk lists b after a, so it meets b first through a/x.
+	wantSection(t, walkAll(t, mustOpen(t, im, im.Size()), 10), "UDF 2.50 2.3.6.8")
+}
+
 func TestFS_DirectoryCycles(t *testing.T) {
 	// A directory has one parent (ECMA-167 4/8.6) and no hard links (UDF
 	// 2.50 2.3.6.8). Each case must end a walk promptly with ErrCorrupt.
@@ -1095,24 +1121,20 @@ func TestFS_DirectoryCycles(t *testing.T) {
 		}
 	})
 	t.Run("no-parent-FID", func(t *testing.T) {
-		// Without a parent FID (its Deleted bit set) the parent is not
-		// checked (design 6.3), so the hard link reads.
+		// Without a parent FID (its Deleted bit set) the parent FID is not
+		// checked (design 6.3); the directory parent map catches the hard
+		// link when b is reached from its second parent.
 		im, lay := hardLink(t)
 		patchFID(im, lay, "b", 0, int(desc.FIDParent|desc.FIDDeleted|desc.FIDDirectory), "")
-		fsys := mustOpen(t, im, im.Size())
-		if got := fsRead(t, fsys, "a/x/f"); got != "f" {
-			t.Errorf("a/x/f holds %q", got)
-		}
+		wantSecondParent(t, im)
 	})
 	t.Run("self-parent", func(t *testing.T) {
 		// A parent FID naming the directory itself (as winiso records it)
-		// says nothing about the parent and is not checked (design 6.3).
+		// says nothing about the parent and is not checked (design 6.3);
+		// the directory parent map catches the hard link.
 		im, lay := hardLink(t)
 		patchFID(im, lay, "b", 0, -1, "b")
-		fsys := mustOpen(t, im, im.Size())
-		if got := fsRead(t, fsys, "a/x/f"); got != "f" {
-			t.Errorf("a/x/f holds %q", got)
-		}
+		wantSecondParent(t, im)
 	})
 	t.Run("ancestor", func(t *testing.T) {
 		// root/a/b/c names a; a has no parent FID, so only the path itself

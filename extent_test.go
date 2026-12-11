@@ -126,6 +126,7 @@ func TestReadAt_ExtRecordedShorter(t *testing.T) {
 			t.Error("data differs")
 		}
 		patchRetag(im, n, feInfoLen, u64(2*sectorSize+1001))
+		s = mustSpace(t, im, im.Size()) // the block cache holds the entry as it was
 		_, err := s.readEntry(icbOf(lay))
 		if ce := wantCorrupt(t, err); ce.Section != "ECMA-167 4/14.9.10" {
 			t.Errorf("Section %q", ce.Section)

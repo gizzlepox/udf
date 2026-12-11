@@ -28,6 +28,8 @@ type directory struct {
 	byName    map[string]int // listed names, then decoded identifiers of translated entries where free
 	parent    desc.LBAddr    // ICB of the first live parent FID (4/14.4.3), when hasParent
 	hasParent bool
+	entry     *entry // the entry of the directory (set by FS.loadDir)
+	selfLink  int    // index of an entry with the Directory bit naming the directory itself, or -1 (set by FS.loadDir)
 }
 
 // lookup returns the entry listed as name; failing that, the translated

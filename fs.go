@@ -32,7 +32,8 @@ import (
 // wrong kind of file), fs.ErrNotExist, or the errors of the package.
 //
 // The methods of an FS are safe for concurrent use when the io.ReaderAt it
-// was opened on is.
+// was opened on is. An FS caches what it reads of the volume structure
+// (bounded, design 10.3), so the image must not change while it is used.
 type FS struct {
 	rd   *reader
 	vol  *volume
@@ -40,7 +41,22 @@ type FS struct {
 	root *entry
 	info VolumeInfo
 	icb  desc.LBAddr // Root Directory ICB of the File Set Descriptor (ECMA-167 4/14.1.15)
+
+	// Caches (design 10.3), keyed by the ICB a FID names: parsed
+	// directories and entries, immutable once added. parents is the
+	// directory parent map of checkDir (design 6.5).
+	dirs    *lru[icbKey, *directory]
+	entries *lru[icbKey, *entry]
+	parents *lru[icbKey, desc.LBAddr]
 }
+
+// icbKey is the cache key of an ICB address: the partition reference
+// number above the logical block number, an integer so that a cache hit
+// costs one fast map access.
+type icbKey uint64
+
+// keyOf returns the cache key of at.
+func keyOf(at desc.LBAddr) icbKey { return icbKey(at.Partition)<<32 | icbKey(at.Block) }
 
 // Open reads the volume structure of the image r of size bytes and the
 // File Set Descriptor of its default file set (design 10.2): the Volume
@@ -84,6 +100,9 @@ func Open(r io.ReaderAt, size int64) (*FS, error) {
 	}
 	return &FS{
 		rd: rd, vol: vol, sp: sp, root: root, info: volumeInfo(vol), icb: fsd.Root.Location,
+		dirs:    newLRU[icbKey, *directory](dirCacheEntries),
+		entries: newLRU[icbKey, *entry](entryCacheEntries),
+		parents: newLRU[icbKey, desc.LBAddr](dirParentEntries),
 	}, nil
 }
 
@@ -231,7 +250,7 @@ func (f *FS) resolve(op, name string, follow bool) (fileInfo, error) {
 }
 
 // walk resolves the valid path name iteratively (design 9: no recursion).
-// Every directory it looks a name up in is checked by readDir, and a
+// Every directory it looks a name up in is checked by checkDir, and a
 // directory that is already on the path is a cycle, a *CorruptError
 // (ECMA-167 4/8.6: a directory has one parent), so that a hierarchy whose
 // parent FIDs are missing still cannot lead a walk in circles.
@@ -245,20 +264,35 @@ func (f *FS) resolve(op, name string, follow bool) (fileInfo, error) {
 func (f *FS) walk(name string, follow bool) (fileInfo, error) {
 	type frame struct {
 		e      *entry
+		d      *directory  // the parsed directory e when the directory cache held it, else nil
 		icb    desc.LBAddr // ICB the entry was reached by (ECMA-167 4/14.4.5)
 		hidden bool
 	}
-	stack := []frame{{e: f.root, icb: f.icb}}
-	parentOf := func(i int) desc.LBAddr { return stack[max(i-1, 0)].icb } // the root is its own parent (4/8.6)
-	var todo []string                                                     // elements still to resolve, the next one last
-	if name != "." {
-		todo = strings.Split(name, "/")
-		slices.Reverse(todo)
+	// The elements still to resolve are those of links (todo, the next one
+	// last), then those of name not yet taken (rest).
+	var todo []string
+	rest := name
+	if name == "." {
+		rest = ""
 	}
+	pending := func() bool { return len(todo) > 0 || rest != "" }
+	var buf [16]frame // the stack of a path of up to 15 elements without links needs no allocation
+	stack := buf[:1]
+	if n := strings.Count(rest, "/") + 2; n > len(buf) {
+		stack = make([]frame, 1, n) // grows only through links
+	}
+	stack[0] = frame{e: f.root, icb: f.icb}
+	parentOf := func(i int) desc.LBAddr { return stack[max(i-1, 0)].icb } // the root is its own parent (4/8.6)
 	elems, hops := 0, 0
-	for len(todo) > 0 {
-		c := todo[len(todo)-1]
-		todo = todo[:len(todo)-1]
+	for pending() {
+		var c string
+		if n := len(todo); n > 0 {
+			c, todo = todo[n-1], todo[:n-1]
+		} else if i := strings.IndexByte(rest, '/'); i >= 0 {
+			c, rest = rest[:i], rest[i+1:]
+		} else {
+			c, rest = rest, ""
+		}
 		elems++
 		if elems > maxPathComponents {
 			return fileInfo{}, &udferr.CorruptError{Structure: "pathname", Section: "ECMA-167 4/8.7", Offset: -1, Reason: "limit"}
@@ -277,19 +311,25 @@ func (f *FS) walk(name string, follow bool) (fileInfo, error) {
 			stack = stack[:top]
 			continue
 		}
-		d, err := f.readDir(stack[top].e, stack[top].icb, parentOf(top))
-		if err != nil {
+		d := stack[top].d
+		if d == nil {
+			var err error
+			if d, err = f.loadDir(stack[top].e, stack[top].icb); err != nil {
+				return fileInfo{}, err
+			}
+		}
+		if err := f.checkDir(d, stack[top].e, stack[top].icb, parentOf(top)); err != nil {
 			return fileInfo{}, err
 		}
 		de, ok := d.lookup(c)
 		if !ok {
 			return fileInfo{}, fs.ErrNotExist
 		}
-		e, err := f.child(de)
+		e, cd, err := f.child(de)
 		if err != nil {
 			return fileInfo{}, err
 		}
-		if e.fileType == fileTypeSymlink && (len(todo) > 0 || follow) {
+		if e.fileType == fileTypeSymlink && (pending() || follow) {
 			hops++
 			if hops > maxSymlinkHops {
 				return fileInfo{}, &udferr.CorruptError{
@@ -318,7 +358,7 @@ func (f *FS) walk(name string, follow bool) (fileInfo, error) {
 				}
 			}
 		}
-		stack = append(stack, frame{e, de.icb.Location, de.hidden})
+		stack = append(stack, frame{e, cd, de.icb.Location, de.hidden})
 	}
 	top := len(stack) - 1
 	return fileInfo{
@@ -327,23 +367,35 @@ func (f *FS) walk(name string, follow bool) (fileInfo, error) {
 	}, nil
 }
 
-// child reads the entry a directory entry names (ECMA-167 4/14.4.5). Its
-// File Type must be one a directory may reference (readEntry; UDF 2.50
-// 2.3.5.2), and it is a directory (type 4) exactly when the FID has the
-// Directory bit (4/14.4.3); a mismatch is a *CorruptError.
-func (f *FS) child(de dirent) (*entry, error) {
-	e, err := f.sp.readEntry(de.icb)
-	if err != nil {
-		return nil, err
+// child reads the entry a directory entry names (ECMA-167 4/14.4.5),
+// through the entry cache. Its File Type must be one a directory may
+// reference (readEntry; UDF 2.50 2.3.5.2), and it is a directory (type 4)
+// exactly when the FID has the Directory bit (4/14.4.3); a mismatch is a
+// *CorruptError. Errors are not cached. For a FID with the Directory bit
+// whose directory the directory cache holds, the entry comes from there,
+// and the parsed directory is returned too, else d is nil.
+func (f *FS) child(de dirent) (e *entry, d *directory, err error) {
+	k := keyOf(de.icb.Location)
+	if de.isDir {
+		if cd, ok := f.dirs.get(k); ok {
+			return cd.entry, cd, nil // a directory: file type 4, as the Directory bit says
+		}
+	}
+	e, ok := f.entries.get(k)
+	if !ok {
+		if e, err = f.sp.readEntry(de.icb); err != nil {
+			return nil, nil, err
+		}
+		f.entries.add(k, e)
 	}
 	if isDir := e.fileType == fileTypeDirectory; isDir != de.isDir {
-		return nil, &udferr.CorruptError{
+		return nil, nil, &udferr.CorruptError{
 			Structure: "File Identifier Descriptor", Section: "ECMA-167 4/14.4.3", Offset: f.sp.blockOffset(e.addr),
 			Reason: "the Directory bit of " + strconv.Quote(de.name) + " is " + strconv.FormatBool(de.isDir) +
 				", the entry has file type " + strconv.Itoa(int(e.fileType)),
 		}
 	}
-	return e, nil
+	return e, nil, nil
 }
 
 // directory parses the directory fi describes, checked by readDir, or
@@ -356,39 +408,89 @@ func (f *FS) directory(fi fileInfo) (*directory, error) {
 }
 
 // readDir parses the directory e, reached by the ICB icb from the
-// directory with ICB parent (the root from itself), and checks the
-// hierarchy (design 6.5): a directory has one parent and the parent of
-// the root is the root (ECMA-167 4/8.6), so a parent FID (4/14.4.3) must
-// name parent. A directory with no parent FID is not checked, and neither
-// is one whose parent FID names the directory itself, which says nothing
-// about its parent: winiso records that in every directory (design 3.3
-// and 6.3). A FID with the Directory bit naming the directory itself is a hard
-// link to it (UDF 2.50 2.3.6.8). Either is a *CorruptError. With the check
-// of two FIDs naming one directory (readDirectory) and of a directory on
-// its own path (walk), a corrupt hierarchy cannot make a walk revisit a
-// directory.
+// directory with ICB parent (the root from itself), through the directory
+// cache (loadDir), and checks it (checkDir).
 func (f *FS) readDir(e *entry, icb, parent desc.LBAddr) (*directory, error) {
+	d, err := f.loadDir(e, icb)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.checkDir(d, e, icb, parent); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// loadDir parses the directory e, the entry of the ICB icb, or returns it
+// from the directory cache. The parsed directory records e and the first
+// entry with the Directory bit naming icb itself, for checkDir. Errors are
+// not cached.
+func (f *FS) loadDir(e *entry, icb desc.LBAddr) (*directory, error) {
+	k := keyOf(icb)
+	if d, ok := f.dirs.get(k); ok {
+		return d, nil
+	}
 	d, err := f.sp.readDirectory(e)
 	if err != nil {
 		return nil, err
 	}
-	off := f.sp.blockOffset(e.addr)
+	d.entry, d.selfLink = e, -1
+	for i, c := range d.entries {
+		if c.isDir && c.icb.Location == icb {
+			d.selfLink = i
+			break
+		}
+	}
+	f.dirs.add(k, d)
+	return d, nil
+}
+
+// checkDir checks the hierarchy at the directory d, the entry e reached
+// by the ICB icb from the directory with ICB parent (the root from
+// itself), on every lookup in it and every listing of it, cached or not
+// (design 6.5): a directory has one parent and the parent of the root is
+// the root (ECMA-167 4/8.6), so a parent FID (4/14.4.3) must name parent.
+// A FID with the Directory bit naming the directory itself is a hard link
+// to it (UDF 2.50 2.3.6.8). Either is a *CorruptError.
+//
+// A directory with no parent FID, or whose parent FID names the directory
+// itself (winiso records that in every directory, design 3.3 quirk 8),
+// says nothing about its parent; for it the directory parent map of the
+// FS keeps the first parent it was reached from, and reaching it from
+// another parent is a hard link to a directory (UDF 2.50 2.3.6.8,
+// ECMA-167 4/8.6), a *CorruptError. On a valid volume every directory has
+// one parent, so the map never reports an error there, in any order of
+// access. The map holds at most 65536 directories (design 9) and forgets
+// the least recently checked: a directory reached again after it was
+// forgotten is recorded anew, never reported, and the check of a
+// directory on its own path (walk) remains. With the check of two FIDs
+// naming one directory (readDirectory), a corrupt hierarchy cannot make a
+// walk revisit a directory.
+func (f *FS) checkDir(d *directory, e *entry, icb, parent desc.LBAddr) error {
 	if d.hasParent && d.parent != parent && d.parent != icb {
-		return nil, &udferr.CorruptError{
-			Structure: "File Identifier Descriptor", Section: "ECMA-167 4/8.6", Offset: off,
+		return &udferr.CorruptError{
+			Structure: "File Identifier Descriptor", Section: "ECMA-167 4/8.6", Offset: f.sp.blockOffset(e.addr),
 			Reason: "the parent FID names the ICB at " + blockName(d.parent) +
 				", the directory was reached from the one at " + blockName(parent),
 		}
 	}
-	for _, c := range d.entries {
-		if c.isDir && c.icb.Location == icb {
-			return nil, &udferr.CorruptError{
-				Structure: "File Identifier Descriptor", Section: "UDF 2.50 2.3.6.8", Offset: off,
-				Reason: "the directory lists itself as " + strconv.Quote(c.name) + ": a hard link to a directory",
+	if d.selfLink >= 0 {
+		return &udferr.CorruptError{
+			Structure: "File Identifier Descriptor", Section: "UDF 2.50 2.3.6.8", Offset: f.sp.blockOffset(e.addr),
+			Reason: "the directory lists itself as " + strconv.Quote(d.entries[d.selfLink].name) +
+				": a hard link to a directory",
+		}
+	}
+	if !d.hasParent || d.parent == icb {
+		if first, _ := f.parents.getOrAdd(keyOf(icb), parent); first != parent {
+			return &udferr.CorruptError{
+				Structure: "directory", Section: "UDF 2.50 2.3.6.8", Offset: f.sp.blockOffset(e.addr),
+				Reason: "reached from the directory at " + blockName(parent) + " and from the one at " +
+					blockName(first) + ": a hard link to a directory (ECMA-167 4/8.6: a directory has one parent)",
 			}
 		}
 	}
-	return d, nil
+	return nil
 }
 
 // blockName names logical block at for an error.
@@ -402,7 +504,7 @@ func blockName(at desc.LBAddr) string {
 func (f *FS) dirEntries(des []dirent, dir desc.LBAddr) ([]fs.DirEntry, error) {
 	out := make([]fs.DirEntry, 0, len(des))
 	for _, de := range des {
-		e, err := f.child(de)
+		e, _, err := f.child(de)
 		if err != nil {
 			return out, err
 		}

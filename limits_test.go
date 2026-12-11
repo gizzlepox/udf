@@ -24,6 +24,7 @@ func TestLimits_MatchDesign(t *testing.T) {
 		{"blockCacheBlocks", blockCacheBlocks, 1024},
 		{"dirCacheEntries", dirCacheEntries, 256},
 		{"entryCacheEntries", entryCacheEntries, 4096},
+		{"dirParentEntries", dirParentEntries, 65536},
 	}
 	for _, tt := range tests {
 		if tt.got != tt.want {

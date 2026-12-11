@@ -76,11 +76,13 @@ func (m *metaPartition) runs() []run {
 
 // space is the address space of a logical volume: its partitions by
 // partition reference number (ECMA-167 3/8.8, 4/7.1) and the metadata
-// partition, if any.
+// partition, if any. blocks caches the descriptor blocks readBlock reads,
+// by absolute sector (design 10.3); file data never goes through it.
 type space struct {
-	vol  *volume
-	maps []pmap
-	meta *metaPartition
+	vol    *volume
+	maps   []pmap
+	meta   *metaPartition
+	blocks *lru[uint64, []byte]
 }
 
 // newSpace resolves the partition maps of the logical volume v (ECMA-167
@@ -94,7 +96,7 @@ type space struct {
 // (ECMA-167 3/10.7.3), and maps of type 0 or 3 to 255 (3/10.7.1.1), are an
 // *UnsupportedError.
 func newSpace(v *volume) (*space, error) {
-	s := &space{vol: v, maps: make([]pmap, 0, len(v.lvd.Maps))}
+	s := &space{vol: v, maps: make([]pmap, 0, len(v.lvd.Maps)), blocks: newLRU[uint64, []byte](blockCacheBlocks)}
 	var mm *desc.MetadataMap
 	for i, m := range v.lvd.Maps {
 		switch {
@@ -429,6 +431,9 @@ func (s *space) readDescriptor(ref uint16, b uint32, what, section string, check
 // readBlock locates and reads one block of partition ref, through the
 // Mirror File when mirror is set; a not allocated metadata block reads as
 // zeros. It also returns the block's byte offset, -1 when not allocated.
+// A sector read whole is kept in the block cache and the cached copy is
+// returned for it later; the caller must not change it. A failed read is
+// not cached, so it is tried again next time.
 func (s *space) readBlock(ref uint16, b uint32, mirror bool, what, section string) ([]byte, int64, error) {
 	n, zero, err := s.locate(ref, b, mirror)
 	if err != nil {
@@ -437,7 +442,13 @@ func (s *space) readBlock(ref uint16, b uint32, mirror bool, what, section strin
 	if zero {
 		return make([]byte, sectorSize), -1, nil
 	}
+	if blk, ok := s.blocks.get(n); ok {
+		return blk, offsetOf(n), nil
+	}
 	blk, err := s.vol.rd.readSectors(n, 1, what, section)
+	if err == nil {
+		s.blocks.add(n, blk)
+	}
 	return blk, offsetOf(n), err
 }
 

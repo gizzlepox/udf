@@ -78,7 +78,7 @@ type EntryInfo struct {
 
 // fileInfo is the fs.FileInfo of a file: its entry, the name it was
 // reached by, the Existence bit of its FID, and the ICBs the hierarchy
-// checks of readDir need.
+// checks of checkDir need.
 type fileInfo struct {
 	name        string
 	e           *entry
