@@ -70,9 +70,9 @@ The library reads the default file set and supports the Type 1 physical
 partition and UDF Metadata Partition. It does not read virtual or sparable
 partitions, multi-volume sets, Secure UDF, or real-time file data (file type
 249) by default. Call `udf.Open(r, size, udf.ReadRealTimeFiles())` to opt in to
-reading that data from a raw image. Other unsupported structures return a typed error. See the supported feature
-and standard coverage tables in [docs/design.md](docs/design.md) for
-the complete policy.
+reading that data from a raw image. Other unsupported structures return a
+typed error. See the package documentation and
+[docs/references.md](docs/references.md) for details.
 
 The image must use 2048-byte logical sectors. The library never writes to the
 image. Volume structure reads are cached with bounded memory; keep the image
@@ -119,8 +119,8 @@ written to standard error.
 
 Small synthetic images are built in tests with `internal/udftest`. The real
 image test uses local image paths supplied through `UDF_REAL_IMAGES`; no disc
-images are included. See [docs/plan.md](docs/plan.md) for the survey and test
-method.
+images are included. The tests use synthetic images, fuzz corpora, skeleton
+fixtures, and optional local real-image checks.
 
 ## References
 

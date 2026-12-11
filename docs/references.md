@@ -66,12 +66,12 @@ into a scratch directory outside the repository.
 - A doc comment of a parsed structure names the ECMA clause first and the UDF
   section that restricts it second, for example
   `// FileEntry is a File Entry (ECMA-167 4/14.9; UDF 2.50 2.3.6).`
-- A verification error names the clause whose text it enforces (see
-  `CorruptError.Section` in docs/design.md).
+- A verification error names the clause whose text it enforces in
+  `CorruptError.Section`.
 
 ## Where the code follows which text
 
-| Code (see docs/design.md, "Package layout") | Clauses |
+| Implementation area | Clauses |
 |---|---|
 | `internal/crc` | ECMA-167 3/7.2.6 and 4/7.2.6 (CRC-ITU-T), UDF 2.50 6.5 |
 | `internal/cs0` | ECMA-167 1/7.2.1, 1/7.2.12; UDF 2.50 2.1.1 to 2.1.3, 2.3.4.2, 4.2.2.1, 4.2.2.1.5, 6.7.2 |
