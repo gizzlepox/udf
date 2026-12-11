@@ -308,6 +308,20 @@ func materialize(im *skel.Image, path string) error {
 // Headers Error is accepted and recorded in SevenZipStatus. Oracle sets
 // ImageSize; Fixture is left to the caller.
 func Oracle(ctx context.Context, im *skel.Image, sevenZip, tmpDir string) (Listing, error) {
+	return oracle(ctx, im, sevenZip, tmpDir, true)
+}
+
+// Probe lists im with 7-Zip as Oracle does, normalising and accepting a
+// Headers Error by the same rules, but leaves the hashes empty: the copy it
+// materialises holds the stored sectors only, so probing costs a few
+// megabytes whatever the image size. It tells whether Oracle can list the
+// skeleton before Oracle writes the stamps.
+func Probe(ctx context.Context, im *skel.Image, sevenZip, tmpDir string) (Listing, error) {
+	bare := &skel.Image{Size: im.Size, Stored: im.Stored}
+	return oracle(ctx, bare, sevenZip, tmpDir, false)
+}
+
+func oracle(ctx context.Context, im *skel.Image, sevenZip, tmpDir string, hash bool) (Listing, error) {
 	dir, err := os.MkdirTemp(tmpDir, "udfskel")
 	if err != nil {
 		return Listing{}, err
@@ -341,12 +355,14 @@ func Oracle(ctx context.Context, im *skel.Image, sevenZip, tmpDir string) (Listi
 		l.Normalized = true
 	}
 	l.SevenZipVersion = version
-	xstatus, err := hashEntries(ctx, sevenZip, path, entries, l.Normalized)
-	if err != nil {
-		return Listing{}, err
-	}
-	if xstatus != StatusOK {
-		status = xstatus
+	if hash {
+		xstatus, err := hashEntries(ctx, sevenZip, path, entries, l.Normalized)
+		if err != nil {
+			return Listing{}, err
+		}
+		if xstatus != StatusOK {
+			status = xstatus
+		}
 	}
 	l.SevenZipStatus = status
 	l.Entries = entries

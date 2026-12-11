@@ -558,6 +558,24 @@ func TestOracle_NormalizedOtherErrorFails(t *testing.T) {
 	}
 }
 
+func TestProbe_ListsWithoutHashing(t *testing.T) {
+	bin, calls := fake7z(t, "2", "Unsupported feature", "2", headersError, 5)
+	l, err := Probe(t.Context(), fidImage(true), bin, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !l.Normalized || l.SevenZipStatus != StatusHeadersError || len(l.Entries) != 1 || l.Entries[0].SHA256 != "" {
+		t.Errorf("listing %+v", l)
+	}
+	if got := readCalls(t, calls); got != "l image.udf\nl image-normalized.udf\n" {
+		t.Errorf("7z calls %q", got)
+	}
+	bin, _ = fake7z(t, "2", "Unsupported feature", "2", "Unsupported feature", 5)
+	if _, err := Probe(t.Context(), fidImage(true), bin, t.TempDir()); err == nil {
+		t.Fatal("refusal of the normalised image accepted")
+	}
+}
+
 func TestOracle_CleanListing(t *testing.T) {
 	bin, _ := fake7z(t, "0", "", "0", "", 5)
 	l, err := Oracle(t.Context(), fidImage(true), bin, t.TempDir())
