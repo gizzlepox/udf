@@ -17,6 +17,7 @@ func TestLimits_MatchDesign(t *testing.T) {
 		{"maxStrategy4096Hops", maxStrategy4096Hops, 1024},
 		{"maxAEDsPerFile", maxAEDsPerFile, 65536},
 		{"maxAllocDescriptors", maxAllocDescriptors, 1048576},
+		{"maxExtents", maxExtents, 1048576},
 		{"maxDirectoryData", maxDirectoryData, 64 << 20},
 		{"maxDirectoryEntries", maxDirectoryEntries, 1048576},
 		{"maxSymlinkHops", maxSymlinkHops, 40},

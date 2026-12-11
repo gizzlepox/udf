@@ -712,6 +712,44 @@ func TestReadEntry_MetadataExtent(t *testing.T) {
 	}
 }
 
+func TestEntry_MetadataExtentsBounded(t *testing.T) {
+	// A descriptor in the metadata partition becomes one extent per run of
+	// the Metadata File it crosses, so the extents of a file, and not only
+	// its descriptors, are bounded (design 9). Runs that read as zeros
+	// count, and so do extents in the physical partition.
+	_, lay, s := fileImage(t, udftest.File{Data: []byte("x")}, true)
+	sec := uint64(lay.PartitionStart)
+	s.meta.main = []run{
+		{fileOff: 0, length: sectorSize, sector: sec},
+		{fileOff: sectorSize, length: sectorSize, zero: true},
+		{fileOff: 2 * sectorSize, length: sectorSize, sector: sec + 2},
+	}
+	s.meta.mirrorOnly = false
+	check := func(name string, err error, ok bool) {
+		t.Helper()
+		if ok {
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			return
+		}
+		ce := wantCorrupt(t, err)
+		if ce.Reason != "limit" || ce.Section != "ECMA-167 4/12" || ce.Structure != "File Entry" || ce.Offset != 7 {
+			t.Errorf("%s: error %+v, want the File Entry limit at offset 7", name, ce)
+		}
+	}
+	for limit := 1; limit <= 3; limit++ {
+		m := &extentMap{s: s, limit: limit, name: "File Entry", off: 7}
+		check("metadata, limit "+strconv.Itoa(limit), m.recorded(s.meta.ref, 0, 0, 3*sectorSize), limit == 3)
+	}
+	m := &extentMap{s: s, limit: 1, name: "File Entry", off: 7}
+	check("first physical extent", m.recorded(s.meta.physRef, 0, 0, sectorSize), true)
+	check("second physical extent", m.recorded(s.meta.physRef, 2, sectorSize, sectorSize), false)
+	m = &extentMap{s: s, limit: 1, name: "File Entry", off: 7}
+	m.ext = append(m.ext, extent{length: sectorSize, pos: 0})
+	check("zero extent", m.zero(sectorSize, sectorSize), false)
+}
+
 func TestReadEntry_BadForm(t *testing.T) {
 	for form := uint16(4); form <= 7; form++ {
 		im, lay, s := fileImage(t, udftest.File{Data: []byte("x")}, false)

@@ -304,7 +304,8 @@ func (s *space) nextICB(at desc.LBAddr) (next desc.LBAddr, ok bool, err error) {
 //     *CorruptError. The AED's tag is
 //     verified with its block as Tag Location; its descriptors follow its
 //     24 bytes within the block. At most 65536 AEDs and 1048576 descriptors
-//     are read and an AED reached twice is a loop (design 9).
+//     are read, they map to at most 1048576 extents, and an AED reached twice
+//     is a loop (design 9).
 //   - Every extent contributes its Information Length to the file body
 //     (4/14.9.10, 4/12): the Extent Length for a short_ad or long_ad, the
 //     Information Length field for an ext_ad (4/14.14.3.3, Note 46). Types
@@ -326,7 +327,7 @@ func (s *space) extents(raw desc.Entry, at desc.LBAddr, off, size int64) ([]exte
 	form := raw.ICB.Form()
 	name := desc.DescriptorName(raw.Tag.ID)
 	b, ref, holder := raw.AD, at.Partition, off // descriptors, their partition, their byte offset
-	m := &extentMap{s: s}
+	m := &extentMap{s: s, limit: maxExtents, name: name, off: off}
 	count, aeds := 0, 0
 	seen := map[desc.LBAddr]bool{}
 	for {
@@ -405,9 +406,12 @@ func (s *space) extents(raw desc.Entry, at desc.LBAddr, off, size int64) ([]exte
 type extentMap struct {
 	s       *space
 	ext     []extent
-	end     int64 // data space described so far
-	last    int64 // information length of the last descriptor added
-	partial bool  // an extent whose length is not a block multiple was added
+	end     int64  // data space described so far
+	last    int64  // information length of the last descriptor added
+	partial bool   // an extent whose length is not a block multiple was added
+	limit   int    // extents allowed (maxExtents)
+	name    string // descriptor and byte offset of the entry, for the limit error
+	off     int64
 }
 
 // add appends the extent of the data descriptor ad (types 0 to 2), recorded
@@ -428,7 +432,7 @@ func (m *extentMap) add(ad *desc.AD, ref uint16) error {
 	m.last = length
 	if ad.Type != desc.Recorded {
 		if length > 0 {
-			m.zero(off, length)
+			return m.zero(off, length)
 		}
 		return nil
 	}
@@ -446,13 +450,24 @@ func (m *extentMap) add(ad *desc.AD, ref uint16) error {
 }
 
 // zero appends length bytes that read as zeros from file offset off,
-// merged into a preceding zero extent.
-func (m *extentMap) zero(off, length int64) {
+// merged into a preceding zero extent; a new extent counts toward m.limit.
+func (m *extentMap) zero(off, length int64) error {
 	if k := len(m.ext); k > 0 && m.ext[k-1].pos < 0 {
 		m.ext[k-1].length += length
-		return
+		return nil
 	}
-	m.ext = append(m.ext, extent{off: off, length: length, pos: -1})
+	return m.push(extent{off: off, length: length, pos: -1})
+}
+
+// push appends e, at most m.limit extents in all (design 9): a descriptor
+// in the metadata partition becomes one extent per run of the Metadata File
+// it crosses, so the descriptor limit alone does not bound them.
+func (m *extentMap) push(e extent) error {
+	if len(m.ext) >= m.limit {
+		return &udferr.CorruptError{Structure: m.name, Section: "ECMA-167 4/12", Offset: m.off, Reason: "limit"}
+	}
+	m.ext = append(m.ext, e)
+	return nil
 }
 
 // recorded appends the length recorded bytes at logical block b of
@@ -473,8 +488,7 @@ func (m *extentMap) recorded(part uint16, b uint32, off, length int64) error {
 		if err != nil {
 			return err
 		}
-		m.ext = append(m.ext, extent{off: off, length: length, pos: pos, block: b})
-		return nil
+		return m.push(extent{off: off, length: length, pos: pos, block: b})
 	}
 	runs := s.meta.runs()
 	blocks := (uint64(length) + sectorSize - 1) / sectorSize
@@ -489,11 +503,13 @@ func (m *extentMap) recorded(part uint16, b uint32, off, length int64) error {
 		in := start + done - r.fileOff
 		k := min(length-done, r.length-in)
 		if r.zero {
-			m.zero(off+done, k)
-		} else {
-			m.ext = append(m.ext, extent{
-				off: off + done, length: k, pos: offsetOf(r.sector) + in, block: b + uint32(done/sectorSize), meta: true,
-			})
+			if err := m.zero(off+done, k); err != nil {
+				return err
+			}
+		} else if err := m.push(extent{
+			off: off + done, length: k, pos: offsetOf(r.sector) + in, block: b + uint32(done/sectorSize), meta: true,
+		}); err != nil {
+			return err
 		}
 		done += k
 	}

@@ -12,6 +12,7 @@ const (
 	maxStrategy4096Hops   = 1024     // indirect entries followed under ICB strategy 4096
 	maxAEDsPerFile        = 65536    // Allocation Extent Descriptors followed per file
 	maxAllocDescriptors   = 1048576  // 2^20 descriptors of up to 1 GiB each exceed any disc
+	maxExtents            = 1048576  // extents per file; a descriptor in the metadata partition splits at Metadata File runs
 	maxDirectoryData      = 64 << 20 // bytes of directory data read per directory
 	maxDirectoryEntries   = 1048576  // entries parsed per directory
 	maxSymlinkHops        = 40       // symlinks followed per lookup, as Linux
