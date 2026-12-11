@@ -23,7 +23,9 @@ func TestLimits_MatchDesign(t *testing.T) {
 		{"maxPathComponents", maxPathComponents, 4096},
 		{"blockCacheBlocks", blockCacheBlocks, 1024},
 		{"dirCacheEntries", dirCacheEntries, 256},
+		{"dirCacheBytes", dirCacheBytes, 12 << 20},
 		{"entryCacheEntries", entryCacheEntries, 4096},
+		{"entryCacheBytes", entryCacheBytes, 20 << 20},
 		{"dirParentEntries", dirParentEntries, 65536},
 	}
 	for _, tt := range tests {

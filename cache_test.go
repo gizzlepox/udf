@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/gizzlepox/udf/internal/desc"
 	"github.com/gizzlepox/udf/internal/udftest"
@@ -144,6 +145,104 @@ func TestLRU_CapacityAtLeastOne(t *testing.T) {
 	}
 }
 
+func TestWeightedLRU_DoesNotRetainOversizedItem(t *testing.T) {
+	c := newWeightedLRU[int, int](4, 10, func(v int) int64 { return int64(v) })
+	c.add(1, 11)
+	if c.len() != 0 || c.weight() != 0 {
+		t.Fatalf("oversized item retained: len %d, weight %d", c.len(), c.weight())
+	}
+	c.add(1, 5)
+	c.add(1, 11)
+	if _, ok := c.get(1); ok {
+		t.Fatal("oversized replacement left the old value cached")
+	}
+}
+
+func TestWeightedLRU_StaysWithinBudget(t *testing.T) {
+	const budget int64 = 17
+	c := newWeightedLRU[int, int](8, budget, func(v int) int64 { return int64(v) })
+	for i := 1; i <= 1000; i++ {
+		c.add(i, i%7+1)
+		if got := c.weight(); got > budget {
+			t.Fatalf("after item %d, weight %d exceeds budget %d", i, got, budget)
+		}
+	}
+	ordered := newWeightedLRU[int, int](8, 10, func(v int) int64 { return int64(v) })
+	ordered.add(1, 4)
+	ordered.add(2, 4)
+	ordered.get(1)
+	ordered.add(3, 4)
+	if _, ok := ordered.get(2); ok {
+		t.Fatal("weighted cache did not evict the least recently used item")
+	}
+	if got := ordered.weight(); got > 10 {
+		t.Fatalf("weighted LRU weight %d exceeds budget 10", got)
+	}
+}
+
+func TestWeightedLRU_GetOrAddKeepsBudget(t *testing.T) {
+	c := newWeightedLRU[int, int](8, 10, func(v int) int64 { return int64(v) })
+	if v, ok := c.getOrAdd(1, 11); ok || v != 11 || c.len() != 0 {
+		t.Fatalf("getOrAdd of an oversized value = %d, %v, len %d; want it returned, not retained", v, ok, c.len())
+	}
+	for i := range 100 {
+		c.getOrAdd(i, i%4+3)
+		if got := c.weight(); got > 10 {
+			t.Fatalf("after getOrAdd %d, weight %d exceeds budget 10", i, got)
+		}
+	}
+}
+
+func TestCacheWeights_CoverSizes(t *testing.T) {
+	// The weight constants are at least the sizes they stand for.
+	sizes := []struct {
+		name         string
+		size, weight uintptr
+	}{
+		{"dirent", unsafe.Sizeof(dirent{}), direntWeight},
+		{"extent", unsafe.Sizeof(extent{}), extentWeight},
+		{"entry and node", unsafe.Sizeof(entry{}) + unsafe.Sizeof(lruNode[icbKey, *entry]{}), entryBaseWeight},
+		{"directory and node", unsafe.Sizeof(directory{}) + unsafe.Sizeof(lruNode[icbKey, *directory]{}), dirBaseWeight},
+	}
+	for _, s := range sizes {
+		if s.size > s.weight {
+			t.Errorf("%s: %d bytes, weight %d", s.name, s.size, s.weight)
+		}
+	}
+
+	e := &entry{ext: make([]extent, 3, 4), embedded: make([]byte, 100)}
+	if got, want := entryWeight(e), int64(entryBaseWeight+4*extentWeight+100); got != want {
+		t.Errorf("entryWeight = %d, want %d", got, want)
+	}
+	d := &directory{
+		entries: []dirent{{name: "abc"}, {name: "de"}},
+		byName:  map[string]int{"abc": 0, "de": 1, "decoded/name": 1},
+		entry:   e,
+	}
+	want := int64(dirBaseWeight + 2*direntWeight + 3*nameIndexWeight + len("abc") + len("de") + len("decoded/name"))
+	want += entryWeight(e)
+	if got := directoryWeight(d); got != want {
+		t.Errorf("directoryWeight = %d, want %d", got, want)
+	}
+}
+
+func TestCacheKey_IncludesPartition(t *testing.T) {
+	a := keyOf(desc.LBAddr{Block: 42, Partition: 1})
+	b := keyOf(desc.LBAddr{Block: 42, Partition: 2})
+	if a == b {
+		t.Fatal("ICBs at the same block in different partitions have the same key")
+	}
+	c := newLRU[icbKey, int](2)
+	c.add(a, 1)
+	c.add(b, 2)
+	if got, ok := c.get(a); !ok || got != 1 {
+		t.Errorf("first partition lookup = %d, %v", got, ok)
+	}
+	if got, ok := c.get(b); !ok || got != 2 {
+		t.Errorf("second partition lookup = %d, %v", got, ok)
+	}
+}
+
 func TestLRU_Concurrent(t *testing.T) {
 	// Run with the race detector: parallel adds and gets keep the bound.
 	c := newLRU[int, int](64)
@@ -268,6 +367,10 @@ func TestCaches_Bounded(t *testing.T) {
 		t.Errorf("caches not full: %d directories, %d entries, %d blocks",
 			fsys.dirs.len(), fsys.entries.len(), fsys.sp.blocks.len())
 	}
+	if fsys.dirs.weight() > dirCacheBytes || fsys.entries.weight() > entryCacheBytes {
+		t.Errorf("cache weights: directories %d/%d, entries %d/%d",
+			fsys.dirs.weight(), dirCacheBytes, fsys.entries.weight(), entryCacheBytes)
+	}
 }
 
 // walkSum walks fsys and returns each path with its mode, size and, for
@@ -360,10 +463,156 @@ func TestCaches_ErrorsNotCached(t *testing.T) {
 	}
 }
 
+func TestBlockCache_FailedDescriptorReadIsRetried(t *testing.T) {
+	im := openFixture(t, "bd250_imgburn")
+	probe := mustOpen(t, im, im.Size)
+	stream := imgBurnStream(t, probe)
+	sector, err := probe.sp.sectorOf(stream.icb.Location.Partition, stream.icb.Location.Block)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r := &failOnceAtReader{r: im, off: offsetOf(sector)}
+	r.remaining.Store(true)
+	fsys := mustOpen(t, r, im.Size)
+	if _, err := fsys.Stat("BDMV/STREAM"); !errors.Is(err, errReader) {
+		t.Fatalf("first Stat error = %v, want the one-shot reader error", err)
+	}
+	if r.failures.Load() != 1 {
+		t.Fatalf("reader failed %d times, want 1", r.failures.Load())
+	}
+	if _, ok := fsys.sp.blocks.get(sector); ok {
+		t.Fatal("failed descriptor sector was retained in the block cache")
+	}
+	if _, err := fsys.Stat("BDMV/STREAM"); err != nil {
+		t.Fatalf("second Stat after the reader recovered: %v", err)
+	}
+}
+
+func TestBlockCache_HitAfterEntryEviction(t *testing.T) {
+	im := openFixture(t, "bd250_imgburn")
+	cr := &countingReader{r: im}
+	fsys := mustOpen(t, cr, im.Size)
+	fsys.entries = newLRU[icbKey, *entry](1)
+	fsys.dirs = newLRU[icbKey, *directory](1)
+
+	stream := imgBurnStream(t, fsys)
+	streamEntry, _, err := fsys.child(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamDir, err := fsys.loadDir(streamEntry, stream.icb.Location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(streamDir.entries) == 0 {
+		t.Fatal("BDMV/STREAM has no entries")
+	}
+	if _, _, err := fsys.child(streamDir.entries[0]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsys.loadDir(fsys.root, fsys.icb); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := fsys.entries.get(keyOf(stream.icb.Location)); ok {
+		t.Fatal("test precondition: the entry cache still holds BDMV/STREAM")
+	}
+	if _, ok := fsys.dirs.get(keyOf(stream.icb.Location)); ok {
+		t.Fatal("test precondition: the directory cache still holds BDMV/STREAM")
+	}
+	cr.reset()
+	if _, _, err := fsys.child(stream); err != nil {
+		t.Fatal(err)
+	}
+	if got := cr.calls.Load(); got != 0 {
+		t.Errorf("re-reading the evicted entry issued %d ReadAt calls, want a block-cache hit", got)
+	}
+}
+
+func TestChild_DirectoryBitMismatchIgnoresDirectoryCache(t *testing.T) {
+	// A FID without the Directory bit naming a directory held in the
+	// directory cache is rejected exactly as on an FS whose cache is empty.
+	fsys, _ := openFixtureFS(t, "bd250_imgburn")
+	stream := imgBurnStream(t, fsys)
+	streamEntry, _, err := fsys.child(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsys.loadDir(streamEntry, stream.icb.Location); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fsys.dirs.get(keyOf(stream.icb.Location)); !ok {
+		t.Fatal("test precondition: directory cache does not hold BDMV/STREAM")
+	}
+	bad := stream
+	bad.isDir = false
+	_, _, cachedErr := fsys.child(bad)
+
+	cold, _ := openFixtureFS(t, "bd250_imgburn")
+	coldBad := imgBurnStream(t, cold)
+	if _, ok := cold.dirs.get(keyOf(coldBad.icb.Location)); ok {
+		t.Fatal("test precondition: a new FS holds BDMV/STREAM in its directory cache")
+	}
+	coldBad.isDir = false
+	_, _, coldErr := cold.child(coldBad)
+
+	var ce *CorruptError
+	if !errors.As(cachedErr, &ce) {
+		t.Fatalf("FID without the Directory bit naming a cached directory: error %v, want a *CorruptError", cachedErr)
+	}
+	if coldErr == nil || cachedErr.Error() != coldErr.Error() {
+		t.Fatalf("cached error %v, uncached error %v, want the same rejection", cachedErr, coldErr)
+	}
+}
+
 // failingReader fails every read while fail is set.
 type failingReader struct {
 	r    io.ReaderAt
 	fail atomic.Bool
+}
+
+// failOnceAtReader fails the first ReadAt of one exact sector, then delegates.
+type failOnceAtReader struct {
+	r         io.ReaderAt
+	off       int64
+	remaining atomic.Bool
+	failures  atomic.Int32
+}
+
+func (f *failOnceAtReader) ReadAt(p []byte, off int64) (int, error) {
+	if off == f.off && len(p) == sectorSize && f.remaining.CompareAndSwap(true, false) {
+		f.failures.Add(1)
+		return 0, errReader
+	}
+	return f.r.ReadAt(p, off)
+}
+
+// imgBurnStream returns the directory entry for BDMV/STREAM after loading
+// only its parent directory, without reading STREAM's File Entry.
+func imgBurnStream(t *testing.T, fsys *FS) dirent {
+	t.Helper()
+	root, err := fsys.loadDir(fsys.root, fsys.icb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bdmv, ok := root.lookup("BDMV")
+	if !ok {
+		t.Fatal("BDMV not found")
+	}
+	bdmvEntry, _, err := fsys.child(bdmv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bdmvDir, err := fsys.loadDir(bdmvEntry, bdmv.icb.Location)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream, ok := bdmvDir.lookup("STREAM")
+	if !ok {
+		t.Fatal("BDMV/STREAM not found")
+	}
+	return stream
 }
 
 var errReader = errors.New("reader failed")

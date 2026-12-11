@@ -18,6 +18,21 @@ const (
 	maxPathComponents     = 4096     // path components resolved per lookup
 	blockCacheBlocks      = 1024     // block cache size, 2 MiB of 2 KiB blocks, bounded memory
 	dirCacheEntries       = 256      // parsed directory cache, bounded memory
+	dirCacheBytes         = 12 << 20 // parsed directory cache weight budget (directoryWeight), bounded memory
 	entryCacheEntries     = 4096     // parsed entry cache, bounded memory
+	entryCacheBytes       = 20 << 20 // parsed entry cache weight budget (entryWeight), bounded memory
 	dirParentEntries      = 65536    // directory parent map (design 6.5), bounded memory
+)
+
+// Approximate bytes of cached values (design 9), at least the sizes on
+// 64-bit platforms (TestCacheWeights_CoverSizes): a dirent and an extent
+// with their slice slot, a name index slot of a map[string]int at its
+// lowest load, and the fixed share of an entry or a directory with its
+// cache node and key map slot.
+const (
+	direntWeight    = 48
+	extentWeight    = 32
+	nameIndexWeight = 64
+	entryBaseWeight = 512
+	dirBaseWeight   = 256
 )

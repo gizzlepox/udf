@@ -100,8 +100,8 @@ func Open(r io.ReaderAt, size int64) (*FS, error) {
 	}
 	return &FS{
 		rd: rd, vol: vol, sp: sp, root: root, info: volumeInfo(vol), icb: fsd.Root.Location,
-		dirs:    newLRU[icbKey, *directory](dirCacheEntries),
-		entries: newLRU[icbKey, *entry](entryCacheEntries),
+		dirs:    newWeightedLRU[icbKey, *directory](dirCacheEntries, dirCacheBytes, directoryWeight),
+		entries: newWeightedLRU[icbKey, *entry](entryCacheEntries, entryCacheBytes, entryWeight),
 		parents: newLRU[icbKey, desc.LBAddr](dirParentEntries),
 	}, nil
 }
