@@ -53,15 +53,28 @@ func acceptable(err error) bool {
 // Symbolic links are read with ReadLink and followed with Stat. ReadFile is
 // never called: it allocates the recorded size (design 7, decision 10).
 func exercise(r io.ReaderAt, size int64) error {
+	_, err := exerciseCount(r, size)
+	return err
+}
+
+// reach counts what one exercise run covered.
+type reach struct {
+	entries int   // entries the walk visited
+	bytes   int64 // bytes ReadAt returned from regular files
+}
+
+// exerciseCount is exercise, also returning what the run reached so a test
+// can tell a vacuous run from a real one.
+func exerciseCount(r io.ReaderAt, size int64) (reach, error) {
+	var rc reach
 	fsys, err := Open(r, size)
 	if err != nil {
 		if acceptable(err) {
-			return nil
+			return rc, nil
 		}
-		return fmt.Errorf("Open: %w", err)
+		return rc, fmt.Errorf("Open: %w", err)
 	}
 	_ = fsys.VolumeInfo()
-	count := 0
 	err = fs.WalkDir(fsys, ".", func(name string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if acceptable(walkErr) {
@@ -69,8 +82,8 @@ func exercise(r io.ReaderAt, size int64) error {
 			}
 			return fmt.Errorf("walk %q: %w", name, walkErr)
 		}
-		count++
-		if count > fuzzMaxWalk {
+		rc.entries++
+		if rc.entries > fuzzMaxWalk {
 			return errWalkLimit
 		}
 		if !fs.ValidPath(name) {
@@ -92,12 +105,14 @@ func exercise(r io.ReaderAt, size int64) error {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		return exerciseFile(fsys, name, info.Size())
+		n, err := exerciseFile(fsys, name, info.Size())
+		rc.bytes += n
+		return err
 	})
 	if err == nil || errors.Is(err, errWalkLimit) {
-		return nil
+		return rc, nil
 	}
-	return err
+	return rc, err
 }
 
 // exerciseLink reads the link name and resolves it.
@@ -112,64 +127,65 @@ func exerciseLink(fsys *FS, name string) error {
 }
 
 // exerciseFile reads the first and last fuzzReadBytes of the file name of
-// the given size through Open and ReadAt.
-func exerciseFile(fsys *FS, name string, size int64) error {
+// the given size through Open and ReadAt and returns the bytes read.
+func exerciseFile(fsys *FS, name string, size int64) (int64, error) {
 	if size < 0 {
-		return fmt.Errorf("%q has size %d", name, size)
+		return 0, fmt.Errorf("%q has size %d", name, size)
 	}
 	f, err := fsys.Open(name)
 	if err != nil {
 		if acceptable(err) {
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("open %q: %w", name, err)
+		return 0, fmt.Errorf("open %q: %w", name, err)
 	}
 	defer f.Close()
 	ra, ok := f.(io.ReaderAt)
 	if !ok {
-		return fmt.Errorf("%q does not implement io.ReaderAt", name)
+		return 0, fmt.Errorf("%q does not implement io.ReaderAt", name)
 	}
 	n := min(size, fuzzReadBytes)
 	buf := make([]byte, n)
+	var read int64
 	for _, off := range []int64{0, size - n} {
 		got, err := ra.ReadAt(buf, off)
+		read += int64(got)
 		switch {
 		case err == nil || err == io.EOF:
 			if got != len(buf) {
-				return fmt.Errorf("ReadAt %q at %d: %d of %d bytes inside size %d without an error",
+				return read, fmt.Errorf("ReadAt %q at %d: %d of %d bytes inside size %d without an error",
 					name, off, got, len(buf), size)
 			}
 		case !acceptable(err):
-			return fmt.Errorf("ReadAt %q at %d: %w", name, off, err)
+			return read, fmt.Errorf("ReadAt %q at %d: %w", name, off, err)
 		}
 	}
-	return nil
+	return read, nil
 }
 
-// watchdog runs fn and fails the fuzz run if it takes longer than d (2 s).
-// A panic in fn fails the run with its stack; on a timeout the stacks of all
-// goroutines are logged to show where fn hangs. fn reports with t.Error,
-// never t.Fatal, since it runs on another goroutine.
-func watchdog(t *testing.T, d time.Duration, fn func()) { //nolint:unparam // d is part of the design 11.4 interface
+// watchdog runs fn and fails the run if it takes longer than d (2 s). fn
+// runs on another goroutine and must not touch t: it returns its failure,
+// which watchdog reports. A panic in fn fails the run with its stack; on a
+// timeout the stacks of all goroutines are logged to show where fn hangs,
+// and fn, still running, can no longer report into a finished test.
+func watchdog(t *testing.T, d time.Duration, fn func() error) { //nolint:unparam // d is part of the design 11.4 interface
 	t.Helper()
-	done := make(chan string, 1)
+	done := make(chan error, 1)
 	go func() {
 		defer func() {
 			if p := recover(); p != nil {
 				buf := make([]byte, 64<<10)
-				done <- fmt.Sprintf("panic: %v\n%s", p, buf[:runtime.Stack(buf, false)])
-				return
+				done <- fmt.Errorf("panic: %v\n%s", p, buf[:runtime.Stack(buf, false)])
 			}
-			done <- ""
 		}()
-		fn()
+		done <- fn()
 	}()
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
-	case p := <-done:
-		if p != "" {
-			t.Fatal(p)
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
 		}
 	case <-timer.C:
 		buf := make([]byte, 1<<20)
@@ -374,10 +390,8 @@ func FuzzOpenSynthetic(f *testing.F) {
 	}
 	f.Add(winisoSeed(f))
 	f.Fuzz(func(t *testing.T, data []byte) {
-		watchdog(t, fuzzWatchdog, func() {
-			if err := exercise(bytes.NewReader(data), int64(len(data))); err != nil {
-				t.Error(err)
-			}
+		watchdog(t, fuzzWatchdog, func() error {
+			return exercise(bytes.NewReader(data), int64(len(data)))
 		})
 	})
 }
@@ -396,10 +410,8 @@ func FuzzOpenSkeleton(f *testing.F) {
 	}
 	f.Fuzz(func(t *testing.T, script []byte) {
 		for _, im := range patchFixtures(fixtures, script) {
-			watchdog(t, fuzzWatchdog, func() {
-				if err := exercise(im, im.Size); err != nil {
-					t.Error(err)
-				}
+			watchdog(t, fuzzWatchdog, func() error {
+				return exercise(im, im.Size)
 			})
 		}
 	})
@@ -438,10 +450,45 @@ func TestAcceptable_Table(t *testing.T) {
 	}
 }
 
+// TestExercise_Reaches guards the harness against vacuous runs: on the
+// unmodified fixtures and the synthetic tree, exercise must walk entries and
+// read file bytes, or every fuzz target would pass without testing reads.
+func TestExercise_Reaches(t *testing.T) {
+	const minEntries, minBytes = 10, 16 << 10
+	fixtures, err := fuzzFixtures()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type input struct {
+		name string
+		r    io.ReaderAt
+		size int64
+	}
+	inputs := make([]input, 0, len(fixtures)+2)
+	for i, im := range fixtures {
+		inputs = append(inputs, input{fixtureNames[i], im, im.Size})
+	}
+	for _, metadata := range []bool{false, true} {
+		data := buildBytes(t, udftest.Spec{Root: fuzzTree(), Metadata: metadata})
+		inputs = append(inputs, input{fmt.Sprintf("fuzzTree metadata=%t", metadata), bytes.NewReader(data), int64(len(data))})
+	}
+	for _, in := range inputs {
+		rc, err := exerciseCount(in.r, in.size)
+		if err != nil {
+			t.Errorf("%s: %v", in.name, err)
+			continue
+		}
+		if rc.entries < minEntries || rc.bytes < minBytes {
+			t.Errorf("%s: walked %d entries and read %d bytes, want at least %d and %d",
+				in.name, rc.entries, rc.bytes, minEntries, minBytes)
+		}
+	}
+}
+
 // truncationPoints returns at least 64 image sizes to cut im at: 64 evenly
-// spread sector counts, the middle of every stored sector (VRS, VDS,
-// anchors, LVID, metadata file, directories and entries), and one sector
-// either side of each partition end.
+// spread sector counts, the start and the middle of every stored sector
+// (VRS, VDS, anchors, LVID, metadata file, directories and entries), and
+// one sector either side of each partition end.
 func truncationPoints(im *skel.Image) []int64 {
 	sectors := uint64(im.Size / sectorSize)
 	cuts := map[int64]bool{}
@@ -449,6 +496,7 @@ func truncationPoints(im *skel.Image) []int64 {
 		cuts[int64(i*sectors/64)*sectorSize] = true
 	}
 	for _, n := range storedSectors(im) {
+		cuts[int64(n)*sectorSize] = true
 		cuts[int64(n)*sectorSize+sectorSize/2] = true
 		if pd, err := desc.ParsePD(im.Stored[n], uint32(n)); err == nil {
 			end := int64(pd.Start) + int64(pd.Length)
@@ -479,10 +527,11 @@ func TestOpen_TruncatedEverySector(t *testing.T) {
 				t.Fatalf("%d truncation points, want at least 64", len(cuts))
 			}
 			for _, cut := range cuts {
-				watchdog(t, fuzzWatchdog, func() {
+				watchdog(t, fuzzWatchdog, func() error {
 					if err := exercise(truncated{im, cut}, cut); err != nil {
-						t.Errorf("cut at %d: %v", cut, err)
+						return fmt.Errorf("cut at %d: %w", cut, err)
 					}
+					return nil
 				})
 			}
 		})
@@ -500,10 +549,11 @@ func TestOpen_ZeroedEachStoredSector(t *testing.T) {
 			c := shallowCopy(im)
 			for _, n := range storedSectors(im) {
 				c.Stored[n] = zero
-				watchdog(t, fuzzWatchdog, func() {
+				watchdog(t, fuzzWatchdog, func() error {
 					if err := exercise(c, c.Size); err != nil {
-						t.Errorf("sector %d zeroed: %v", n, err)
+						return fmt.Errorf("sector %d zeroed: %w", n, err)
 					}
+					return nil
 				})
 				c.Stored[n] = im.Stored[n]
 			}

@@ -21,7 +21,7 @@ Make targets:
 - `make lint`: golangci-lint with `.golangci.yml`.
 - `make test`: all tests with the race detector.
 - `make test-real IMAGES=...`: tests against real disc images (env gated).
-- `make fuzz [FUZZTIME=30s]`: every fuzz target of every package.
+- `make fuzz [FUZZTIME=30s] [FUZZMINIMIZETIME=1s]`: every fuzz target of every package. The FuzzOpenSynthetic corpus is not committed (too large), so plain `go test` replays only its in-code seeds.
 - `make bench`: benchmarks.
 - `make vuln`: govulncheck (needs network).
 - `make fixtures IMAGES=...`: regenerate skeleton fixtures into `testdata`.

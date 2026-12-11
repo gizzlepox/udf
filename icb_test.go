@@ -746,8 +746,14 @@ func TestEntry_MetadataExtentsBounded(t *testing.T) {
 	check("first physical extent", m.recorded(s.meta.physRef, 0, 0, sectorSize), true)
 	check("second physical extent", m.recorded(s.meta.physRef, 2, sectorSize, sectorSize), false)
 	m = &extentMap{s: s, limit: 1, name: "File Entry", off: 7}
-	m.ext = append(m.ext, extent{length: sectorSize, pos: 0})
+	check("recorded extent", m.push(extent{length: sectorSize, pos: 0}), true)
 	check("zero extent", m.zero(sectorSize, sectorSize), false)
+	m = &extentMap{s: s, limit: 1, name: "File Entry", off: 7}
+	check("first zero extent", m.zero(0, sectorSize), true)
+	check("adjacent zero range", m.zero(sectorSize, sectorSize), true)
+	if len(m.ext) != 1 || m.ext[0].length != 2*sectorSize {
+		t.Errorf("merged zero extents %+v, want one of %d bytes", m.ext, 2*sectorSize)
+	}
 }
 
 func TestReadEntry_BadForm(t *testing.T) {
