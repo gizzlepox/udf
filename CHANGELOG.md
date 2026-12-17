@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `File.Extents`, which reports where the data of a file lies in the image.
 - Add opt-in reading of real-time file data through `ReadRealTimeFiles` and
   the `udfls -real-time` flag.
 - Add the `udfls` command for listing UDF images, showing volume information,

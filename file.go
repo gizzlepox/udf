@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"math"
 	"sync/atomic"
+
+	"github.com/gizzlepox/udf/internal/desc"
 )
 
 // File is an open file of an FS: fs.File, fs.ReadDirFile for directories,
@@ -195,4 +197,29 @@ func (f *File) Close() error {
 		return f.pathError("close", fs.ErrClosed)
 	}
 	return nil
+}
+
+// Extent is a recorded piece of a file's data: Length bytes from byte Offset
+// of the file, stored from byte Position of the image.
+type Extent struct {
+	Offset, Length, Position int64
+}
+
+// Extents returns where the data of the file is recorded in the image, in
+// file order, so that a caller can read it along with the rest of the image.
+// Bytes of the file that no extent covers read as zeros. ok is false when the
+// data cannot be located this way: for a directory, for data embedded in the
+// file entry, and for a real-time file without [ReadRealTimeFiles].
+func (f *File) Extents() (extents []Extent, ok bool) {
+	e := f.e
+	if f.check("read", true) != nil || e.raw.ICB.Form() == desc.FormEmbedded ||
+		e.fileType == fileTypeRealTime && !f.fsys.readRealTime {
+		return nil, false
+	}
+	for _, x := range e.ext {
+		if length := min(x.length, e.size-x.off); x.pos >= 0 && length > 0 {
+			extents = append(extents, Extent{Offset: x.off, Length: length, Position: x.pos})
+		}
+	}
+	return extents, true
 }
